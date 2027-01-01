@@ -21,11 +21,11 @@ JCEvns 是纯 Python 项目，没有第三方运行依赖，不需要编译 C/C+
 在 Releases 页面下载 `jcevns-<版本>-py3-none-any.whl`，然后在下载目录执行：
 
 ```powershell
-py -m pip install --no-index "jcevns-0.1.0-py3-none-any.whl"
+py -m pip install --no-index "jcevns-0.1.1-py3-none-any.whl"
 ```
 
 ```sh
-python3 -m pip install --no-index jcevns-0.1.0-py3-none-any.whl
+python3 -m pip install --no-index jcevns-0.1.1-py3-none-any.whl
 ```
 
 `--no-index` 表示不访问网络索引；wheel 没有依赖，所以可以在离线环境安装。安装后如果 Python 的 `Scripts`（Windows）或 `bin` 目录在 PATH 里，可以直接写 `jcevns ...`；否则用 `py -m jcevns ...` 或 `python3 -m jcevns ...`。
