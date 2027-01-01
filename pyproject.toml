@@ -11,8 +11,8 @@ requires-python = ">=3.10"
 dependencies = []
 
 [project.urls]
-Homepage = "https://github.com/JesseMaple/JCEvns"
-Repository = "https://github.com/JesseMaple/JCEvns"
+Homepage = "https://github.com/JokerChau/JCEvns"
+Repository = "https://github.com/JokerChau/JCEvns"
 
 [project.scripts]
 jcevns = "jcevns.cli:main"

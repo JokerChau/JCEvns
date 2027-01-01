@@ -6,7 +6,7 @@ JCEvns 是一个 C/C++ 开发环境切换工具：把**编译器 + 构建器（N
 
 ## 获取与安装
 
-仓库地址：<https://github.com/JesseMaple/JCEvns>。发布好的 wheel 和可执行文件在仓库的 **Releases** 页面。
+仓库地址：<https://github.com/JokerChau/JCEvns>。发布好的 wheel 和可执行文件在仓库的 **Releases** 页面。
 
 | 你是谁 | 怎么拿到 | 需要什么 |
 |---|---|---|
@@ -33,13 +33,13 @@ python3 -m pip install --no-index jcevns-0.1.0-py3-none-any.whl
 ### 有 Python：clone 仓库
 
 ```powershell
-git clone https://github.com/JesseMaple/JCEvns.git
+git clone https://github.com/JokerChau/JCEvns.git
 cd JCEvns
 py -m pip install -e .
 ```
 
 ```sh
-git clone https://github.com/JesseMaple/JCEvns.git
+git clone https://github.com/JokerChau/JCEvns.git
 cd JCEvns
 python3 -m pip install -e .
 ```
