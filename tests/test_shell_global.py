@@ -1,0 +1,541 @@
+"""shell 集成、global 持久化与 POSIX 启动脚本的测试。"""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from _support import (
+    SRC_DIR,
+    add_kit_args,
+    isolated_env,
+    make_toolchain,
+    run_cli,
+)
+
+from jcevns.environment import KitEnvironment, render_posix_global_script
+from jcevns.errors import JcevnsError
+from jcevns.global_env import (
+    apply_windows_global,
+    apply_posix_global,
+    plan_windows_global,
+    posix_rc_path,
+    update_managed_block,
+)
+from jcevns.presets import PRESETS_FILENAME
+from jcevns.shell_integration import (
+    render_init_script,
+    resolve_shell_command,
+)
+
+
+def find_bash() -> str | None:
+    found = shutil.which("bash")
+    if found:
+        return found
+    candidates = [
+        r"C:\Program Files\Git\bin\bash.exe",
+        r"C:\Program Files\Git\usr\bin\bash.exe",
+    ]
+    for candidate in candidates:
+        if Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def synthetic_posix_env(name: str, base: str, lib: str) -> KitEnvironment:
+    """构造纯 POSIX 路径的环境，避免在 Windows 上测试时混入盘符和分号。"""
+    path_entries = (
+        f"{base}/compiler/bin",
+        f"{base}/ninja",
+        f"{lib}/bin",
+    )
+    variables = {
+        "JCEVNS_KIT": name,
+        "JCEVNS_LANGUAGE": "cpp",
+        "JCEVNS_HOME": f"{base}/compiler",
+        "JCEVNS_COMPILER": f"{base}/compiler/bin/g++",
+        "JCEVNS_CONSTRUCTOR": f"{base}/ninja/ninja",
+        "JCEVNS_LIBRARIES": lib,
+        "JCEVNS_PATH": ":".join(path_entries),
+        "JCEVNS_CMAKE_PREFIX_PATH": lib,
+    }
+    return KitEnvironment(
+        variables=variables,
+        path_entries=path_entries,
+        cmake_prefix_entries=(lib,),
+    )
+
+
+class ShellScriptTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+
+    def test_init_script_content(self) -> None:
+        ps = render_init_script("powershell", r"E:\Python\python.exe")
+        self.assertIn("param(", ps)
+        self.assertIn("JCEVNS_SHELL_EVAL = 'powershell'", ps)
+        self.assertIn("$exe = 'E:\\Python\\python.exe'", ps)
+        self.assertIn("# jcevns-eval", ps)
+
+        bash = render_init_script("bash", "/usr/bin/python3")
+        self.assertIn("jcevns() {", bash)
+        self.assertIn("JCEVNS_SHELL_EVAL=posix", bash)
+        self.assertIn(
+            "command " + shlex.quote("/usr/bin/python3") + " -m jcevns", bash
+        )
+        self.assertIn("eval ", bash)
+        self.assertEqual(bash, render_init_script("zsh", "/usr/bin/python3"))
+
+        with self.assertRaisesRegex(ValueError, "fish 仍在开发中"):
+            render_init_script("fish")
+        with self.assertRaisesRegex(ValueError, "不支持的 shell"):
+            render_init_script("unknown-shell")
+
+    def test_init_script_with_english_path_and_quotes(self) -> None:
+        ps = render_init_script("powershell", "C:\\Program Files\\Py'ton\\python.exe")
+        self.assertIn("$exe = 'C:\\Program Files\\Py''ton\\python.exe'", ps)
+        sh = render_init_script("bash", "/opt/Py'ton/python")
+        self.assertIn(shlex.quote("/opt/Py'ton/python"), sh)
+
+    def test_init_script_frozen_exe_mode(self) -> None:
+        ps = render_init_script(
+            "powershell", r"C:\Tools\JCEvns\jcevns.exe", frozen=True
+        )
+        self.assertNotIn("-m jcevns", ps)
+        self.assertIn("$out = & $exe @cli", ps)
+        self.assertIn("        & $exe @cli", ps)
+        self.assertIn("$env:JCEVNS_SHELL_EVAL = 'powershell'", ps)
+
+        posix = render_init_script("bash", "/opt/jcevns/jcevns", frozen=True)
+        self.assertNotIn("-m jcevns", posix)
+        self.assertIn(
+            "env JCEVNS_SHELL_EVAL=posix /opt/jcevns/jcevns \"$@\"", posix
+        )
+        self.assertIn("command /opt/jcevns/jcevns \"$@\"", posix)
+
+    def test_bash_syntax_if_available(self) -> None:
+        bash = find_bash()
+        if not bash:
+            self.skipTest("没有找到 bash")
+        for shell in ("bash", "zsh"):
+            script = self.tmp / f"init-{shell}.sh"
+            script.write_text(render_init_script(shell, "/usr/bin/python3"), encoding="utf-8")
+            result = subprocess.run(
+                [bash, "--noprofile", "--norc", "-n", script.name],
+                cwd=self.tmp,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_resolve_shell_command(self) -> None:
+        command = resolve_shell_command()
+        self.assertTrue(command)
+        if os.name == "nt":
+            self.assertIn("cmd", resolve_shell_command("cmd")[0].lower())
+            self.assertTrue(resolve_shell_command("powershell"))
+        else:
+            self.assertTrue(resolve_shell_command("bash"))
+        with self.assertRaisesRegex(ValueError, "找不到|只在 Windows|不支持"):
+            resolve_shell_command("not-a-shell")
+
+    def test_posix_global_script_switches_without_accumulating(self) -> None:
+        bash = find_bash()
+        if not bash:
+            self.skipTest("没有找到 bash")
+        env_a = synthetic_posix_env("kit-a", "/opt/kit-a", "/opt/qt-a")
+        env_b = synthetic_posix_env("kit-b", "/opt/kit-b", "/opt/qt-b")
+        (self.tmp / "global-a.sh").write_text(
+            render_posix_global_script(env_a), encoding="utf-8"
+        )
+        (self.tmp / "global-b.sh").write_text(
+            render_posix_global_script(env_b), encoding="utf-8"
+        )
+        script = "\n".join(
+            [
+                "set -eu",
+                "PATH='/usr/bin:/bin'",
+                "export PATH",
+                "CMAKE_PREFIX_PATH='/user/prefix'",
+                "export CMAKE_PREFIX_PATH",
+                ". ./global-a.sh",
+                "printf 'A_PATH=%s\\n' \"$PATH\"",
+                "printf 'A_PREFIX=%s\\n' \"$CMAKE_PREFIX_PATH\"",
+                "printf 'A_KIT=%s\\n' \"$JCEVNS_KIT\"",
+                "printf 'A_HAS_FILTER=%s\\n' \"$(type __jcevns_filter >/dev/null 2>&1 && echo yes || echo no)\"",
+                ". ./global-b.sh",
+                "printf 'B_PATH=%s\\n' \"$PATH\"",
+                "printf 'B_PREFIX=%s\\n' \"$CMAKE_PREFIX_PATH\"",
+                "printf 'B_KIT=%s\\n' \"$JCEVNS_KIT\"",
+                "printf 'B_LIBRARIES=%s\\n' \"$JCEVNS_LIBRARIES\"",
+            ]
+        )
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.upper().startswith("JCEVNS_")
+            and key.upper() != "CMAKE_PREFIX_PATH"
+        }
+        result = subprocess.run(
+            [bash, "--noprofile", "--norc", "-c", script],
+            cwd=self.tmp,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + "\n" + result.stdout)
+        values = {}
+        for line in result.stdout.splitlines():
+            if "=" in line:
+                key, _, value = line.partition("=")
+                values[key] = value
+        self.assertEqual(values["A_PATH"], "/opt/kit-a/compiler/bin:/opt/kit-a/ninja:/opt/qt-a/bin:/usr/bin:/bin")
+        self.assertEqual(values["A_PREFIX"], "/opt/qt-a:/user/prefix")
+        self.assertEqual(values["A_KIT"], "kit-a")
+        self.assertEqual(values["A_HAS_FILTER"], "no")
+        self.assertEqual(values["B_PATH"], "/opt/kit-b/compiler/bin:/opt/kit-b/ninja:/opt/qt-b/bin:/usr/bin:/bin")
+        self.assertEqual(values["B_PREFIX"], "/opt/qt-b:/user/prefix")
+        self.assertEqual(values["B_KIT"], "kit-b")
+        self.assertEqual(values["B_LIBRARIES"], "/opt/qt-b")
+        self.assertNotIn("/opt/kit-a", values["B_PATH"])
+        self.assertNotIn("/opt/qt-a", values["B_PREFIX"])
+
+
+class PosixGlobalFileTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.config_dir = self.tmp / "config"
+
+    def test_rc_path_selection(self) -> None:
+        self.assertEqual(posix_rc_path(self.home, "zsh", "darwin"), self.home / ".zshrc")
+        self.assertEqual(posix_rc_path(self.home, "bash", "linux"), self.home / ".bashrc")
+        self.assertEqual(posix_rc_path(self.home, "bash", "darwin"), self.home / ".bash_profile")
+        (self.home / ".profile").write_text("# profile\n", encoding="utf-8")
+        self.assertEqual(posix_rc_path(self.home, "bash", "darwin"), self.home / ".profile")
+        with self.assertRaisesRegex(JcevnsError, "尚未支持"):
+            posix_rc_path(self.home, "fish", "linux")
+
+    def test_update_managed_block_is_idempotent(self) -> None:
+        original = "export FOO=bar\n"
+        block_a = "# >>> JCEVNS >>>\n# A\n# <<< JCEVNS <<<"
+        block_b = "# >>> JCEVNS >>>\n# B\n# <<< JCEVNS <<<"
+        once = update_managed_block(original, block_a)
+        self.assertTrue(once.startswith("export FOO=bar\n"))
+        self.assertEqual(once.count("# >>> JCEVNS >>>"), 1)
+        twice = update_managed_block(once, block_b)
+        self.assertNotIn("# A", twice)
+        self.assertIn("# B", twice)
+        self.assertEqual(twice.count("# >>> JCEVNS >>>"), 1)
+        self.assertTrue(twice.startswith("export FOO=bar\n"))
+        with self.assertRaisesRegex(JcevnsError, "标记不完整"):
+            update_managed_block("# >>> JCEVNS >>>\nbroken", block_a)
+
+    def test_apply_posix_global_writes_script_and_rc(self) -> None:
+        env = synthetic_posix_env("kit-a", "/opt/kit-a", "/opt/qt-a")
+        rc = self.home / ".zshrc"
+        rc.write_text("export EXISTING=1\n", encoding="utf-8")
+        with isolated_env(self.config_dir):
+            result = apply_posix_global(
+                env, home=self.home, shell_name="zsh", platform_name="darwin"
+            )
+            self.assertEqual(result.platform, "posix")
+            self.assertEqual(result.script_path, self.config_dir / "global.sh")
+            self.assertEqual(result.startup_file, rc)
+            self.assertTrue(result.script_path.is_file())
+            script_text = result.script_path.read_text(encoding="utf-8")
+            self.assertIn("export JCEVNS_KIT=kit-a", script_text)
+            self.assertIn("unset -f __jcevns_filter", script_text)
+            rc_text = rc.read_text(encoding="utf-8")
+            self.assertIn("export EXISTING=1", rc_text)
+            self.assertEqual(rc_text.count("# >>> JCEVNS >>>"), 1)
+            self.assertIn(str(result.script_path), rc_text)
+
+            # 第二次运行：替换区块而不是追加，global.sh 也更新成新 kit。
+            env_b = synthetic_posix_env("kit-b", "/opt/kit-b", "/opt/qt-b")
+            apply_posix_global(env_b, home=self.home, shell_name="zsh", platform_name="darwin")
+            rc_text = rc.read_text(encoding="utf-8")
+            self.assertEqual(rc_text.count("# >>> JCEVNS >>>"), 1)
+            self.assertEqual(rc_text.count("# <<< JCEVNS <<<"), 1)
+            self.assertIn("export JCEVNS_KIT=kit-b", result.script_path.read_text(encoding="utf-8"))
+            self.assertNotIn("kit-a", result.script_path.read_text(encoding="utf-8"))
+
+    def test_apply_posix_global_creates_missing_rc(self) -> None:
+        env = synthetic_posix_env("kit-a", "/opt/kit-a", "/opt/qt-a")
+        with isolated_env(self.config_dir):
+            result = apply_posix_global(
+                env, home=self.home, shell_name="bash", platform_name="linux"
+            )
+        self.assertEqual(result.startup_file, self.home / ".bashrc")
+        self.assertTrue(result.startup_file.is_file())
+
+
+def synthetic_windows_env(
+    path_entries: tuple[str, ...],
+    libs: tuple[str, ...],
+) -> KitEnvironment:
+    variables = {
+        "JCEVNS_KIT": "new-kit",
+        "JCEVNS_LANGUAGE": "cpp",
+        "JCEVNS_HOME": "C:\\New\\compiler",
+        "JCEVNS_COMPILER": "C:\\New\\compiler\\bin\\g++.exe",
+        "JCEVNS_CONSTRUCTOR": "C:\\New\\ninja\\ninja.exe",
+        "JCEVNS_LIBRARIES": ";".join(libs),
+        "JCEVNS_PATH": ";".join(path_entries),
+        "JCEVNS_CMAKE_PREFIX_PATH": ";".join(libs),
+    }
+    return KitEnvironment(
+        variables=variables,
+        path_entries=path_entries,
+        cmake_prefix_entries=libs,
+    )
+
+
+class WindowsGlobalPlanTests(unittest.TestCase):
+
+    def test_path_placeholder_and_cmake_merge(self) -> None:
+        env = synthetic_windows_env(
+            ("C:\\New\\compiler\\bin", "C:\\New\\ninja"),
+            ("D:\\NewQt",),
+        )
+        values = {
+            "Path": ("C:\\Base;C:\\Tools", 2),
+            "CMAKE_PREFIX_PATH": ("C:\\UserPrefix;C:\\OldQt", 1),
+            "JCEVNS_PATH": ("C:\\Old\\bin", 1),
+            "JCEVNS_CMAKE_PREFIX_PATH": ("C:\\OldQt", 1),
+            "JCEVNS_KIT": ("old-kit", 1),
+        }
+        writes, deletes = plan_windows_global(values, env)
+        self.assertEqual(deletes, set())
+        self.assertEqual(writes["Path"], ("%JCEVNS_PATH%;C:\\Base;C:\\Tools", 2))
+        self.assertEqual(writes["CMAKE_PREFIX_PATH"], ("D:\\NewQt;C:\\UserPrefix", 1))
+        self.assertEqual(writes["JCEVNS_KIT"], ("new-kit", 1))
+        self.assertEqual(writes["JCEVNS_CMAKE_PREFIX_PATH"], ("D:\\NewQt", 1))
+        self.assertEqual(
+            writes["JCEVNS_PATH"],
+            ("C:\\New\\compiler\\bin;C:\\New\\ninja", 1),
+        )
+        self.assertNotIn("OldQt", writes["CMAKE_PREFIX_PATH"][0])
+
+        # 模拟应用写入后再切到同样的 kit：路径占位符不应重复。
+        applied = dict(values)
+        for name, pair in writes.items():
+            applied[name] = pair
+        for name in deletes:
+            applied.pop(name, None)
+        writes2, deletes2 = plan_windows_global(applied, env)
+        self.assertEqual(deletes2, set())
+        self.assertEqual(writes2["Path"][0].count("%JCEVNS_PATH%"), 1)
+        self.assertEqual(writes2["CMAKE_PREFIX_PATH"], ("D:\\NewQt;C:\\UserPrefix", 1))
+
+    def test_path_type_is_forced_to_expand_sz(self) -> None:
+        env = synthetic_windows_env(("C:\\New\\bin",), ())
+        values = {"Path": ("C:\\Base", 1)}
+        writes, _ = plan_windows_global(values, env)
+        self.assertEqual(writes["Path"], ("%JCEVNS_PATH%;C:\\Base", 2))
+        self.assertIn("JCEVNS_KIT", writes)
+
+    def test_removing_only_library_deletes_empty_cmake_prefix(self) -> None:
+        env = synthetic_windows_env(("C:\\New\\bin",), ())
+        values = {
+            "Path": ("C:\\Base;%JCEVNS_PATH%", 2),
+            "CMAKE_PREFIX_PATH": ("C:\\OldQt", 1),
+            "JCEVNS_CMAKE_PREFIX_PATH": ("C:\\OldQt", 1),
+        }
+        writes, deletes = plan_windows_global(values, env)
+        self.assertEqual(deletes, {"CMAKE_PREFIX_PATH"})
+        self.assertNotIn("CMAKE_PREFIX_PATH", writes)
+        self.assertEqual(writes["JCEVNS_CMAKE_PREFIX_PATH"], ("", 1))
+        self.assertEqual(writes["Path"][0].count("%JCEVNS_PATH%"), 1)
+
+
+class _FakeWinreg:
+    """只实现 apply_windows_global 用到的最小 winreg 接口。"""
+
+    HKEY_CURRENT_USER = object()
+    KEY_READ = 1
+    KEY_SET_VALUE = 2
+    KEY_QUERY_VALUE = 4
+
+    def __init__(self, initial: dict[str, tuple[str, int]]) -> None:
+        self.store = dict(initial)
+
+    def OpenKey(self, hive, subkey, reserved=0, access=0):
+        return _FakeKey(self)
+
+    def EnumValue(self, key, index):
+        items = list(key.store.items())
+        if index >= len(items):
+            raise OSError("no more values")
+        name, (value, typ) = items[index]
+        return name, value, typ
+
+    def SetValueEx(self, key, name, reserved, typ, value):
+        key.store[name] = (value, typ)
+
+    def DeleteValue(self, key, name):
+        if name not in key.store:
+            raise FileNotFoundError(name)
+        del key.store[name]
+
+
+class _FakeKey:
+    def __init__(self, fake: _FakeWinreg) -> None:
+        self.store = fake.store
+        self.fake = fake
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+@unittest.skipUnless(os.name == "nt", "只在 Windows 上验证注册表写入路径")
+class WindowsGlobalApplyTests(unittest.TestCase):
+    """用假的 winreg 验证 apply_windows_global 的写入 / 删除流程。"""
+
+    def test_apply_writes_registry_snapshot(self) -> None:
+        fake = _FakeWinreg(
+            {
+                "Path": ("C:\\Base", 2),
+                "CMAKE_PREFIX_PATH": ("C:\\UserPrefix;C:\\OldQt", 1),
+                "JCEVNS_PATH": ("C:\\Old\\bin", 1),
+                "JCEVNS_CMAKE_PREFIX_PATH": ("C:\\OldQt", 1),
+            }
+        )
+        env = synthetic_windows_env(
+            ("C:\\New\\compiler\\bin", "C:\\New\\ninja"),
+            ("D:\\NewQt",),
+        )
+        with mock.patch.dict(sys.modules, {"winreg": fake}), mock.patch(
+            "jcevns.global_env._broadcast_environment_change"
+        ) as broadcast:
+            result = apply_windows_global(env)
+
+        self.assertEqual(result.platform, "windows")
+        self.assertIn("Path", result.written)
+        self.assertIn("JCEVNS_KIT", result.written)
+        broadcast.assert_called_once()
+        self.assertEqual(fake.store["Path"], ("%JCEVNS_PATH%;C:\\Base", 2))
+        self.assertEqual(
+            fake.store["CMAKE_PREFIX_PATH"], ("D:\\NewQt;C:\\UserPrefix", 1)
+        )
+        self.assertEqual(fake.store["JCEVNS_KIT"], ("new-kit", 1))
+        self.assertEqual(fake.store["JCEVNS_PATH"][0], "C:\\New\\compiler\\bin;C:\\New\\ninja")
+        self.assertNotIn("C:\\OldQt", fake.store["CMAKE_PREFIX_PATH"][0])
+
+    def test_apply_deletes_empty_cmake_prefix(self) -> None:
+        fake = _FakeWinreg(
+            {
+                "Path": ("C:\\Base;%JCEVNS_PATH%", 2),
+                "CMAKE_PREFIX_PATH": ("C:\\OldQt", 1),
+                "JCEVNS_CMAKE_PREFIX_PATH": ("C:\\OldQt", 1),
+            }
+        )
+        env = synthetic_windows_env(("C:\\New\\bin",), ())
+        with mock.patch.dict(sys.modules, {"winreg": fake}), mock.patch(
+            "jcevns.global_env._broadcast_environment_change"
+        ):
+            apply_windows_global(env)
+        self.assertNotIn("CMAKE_PREFIX_PATH", fake.store)
+        self.assertEqual(fake.store["JCEVNS_CMAKE_PREFIX_PATH"], ("", 1))
+
+
+class PowerShellHookIntegrationTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "只在 Windows 实跑 PowerShell 集成")
+    def test_real_powershell_hook_changes_current_session(self) -> None:
+        powershell = shutil.which("powershell") or shutil.which("pwsh")
+        if not powershell:
+            self.skipTest("没有找到 PowerShell")
+
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        tmp = Path(temp.name)
+        config_dir = tmp / "config"
+        tc = make_toolchain(tmp, "ps")
+        with isolated_env(config_dir):
+            code, _, err = run_cli(add_kit_args(tc, "ps-kit"))
+            self.assertEqual(code, 0, err)
+
+        def ps_quote(value: str) -> str:
+            return "'" + value.replace("'", "''") + "'"
+
+        script = "\n".join(
+            [
+                "$ErrorActionPreference = 'Stop'",
+                f"$env:PYTHONPATH = {ps_quote(str(SRC_DIR))}",
+                f"$env:JCEVNS_CONFIG_DIR = {ps_quote(str(config_dir))}",
+                "$env:PYTHONDONTWRITEBYTECODE = '1'",
+                "Remove-Item Env:JCEVNS_SHELL_EVAL -ErrorAction SilentlyContinue",
+                "$env:PATH = 'C:\\Windows\\System32'",
+                f"Invoke-Expression (& {ps_quote(sys.executable)} -m jcevns init powershell | Out-String)",
+                f"jcevns use {ps_quote('ps-kit')}",
+                "Write-Output ('KIT=' + $env:JCEVNS_KIT)",
+                "Write-Output ('HOME=' + $env:JCEVNS_HOME)",
+                "Write-Output ('CMAKE=' + $env:CMAKE_PREFIX_PATH)",
+                "$entries = $env:PATH -split ';'",
+                f"Write-Output ('HAS_BIN=' + [string]($entries -contains {ps_quote(str(tc.bin_dir))}))",
+                "Write-Output ('PATH0=' + $entries[0])",
+            ]
+        )
+        script_path = tmp / "hook.ps1"
+        # Windows PowerShell 5.1 需要 UTF-8 BOM 才能正确读取含中文路径的脚本。
+        script_path.write_text(script, encoding="utf-8-sig")
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.upper().startswith("JCEVNS_")
+        }
+        result = subprocess.run(
+            [
+                powershell,
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(script_path),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=90,
+        )
+        combined = result.stdout + "\n" + result.stderr
+        self.assertEqual(result.returncode, 0, combined)
+        values = {}
+        for line in result.stdout.splitlines():
+            if "=" in line:
+                key, _, value = line.partition("=")
+                values[key.strip()] = value.strip()
+        self.assertEqual(values.get("KIT"), "ps-kit", combined)
+        self.assertEqual(values.get("HOME"), str(tc.root), combined)
+        self.assertEqual(values.get("CMAKE"), str(tc.qt), combined)
+        self.assertEqual(values.get("HAS_BIN"), "True", combined)
+        self.assertEqual(values.get("PATH0"), str(tc.bin_dir), combined)
+
+
+if __name__ == "__main__":
+    unittest.main()

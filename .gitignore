@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+build/
+dist/
+result/
+
+# 本机生成的环境预设，不进入仓库
+CMakeUserPresets.json

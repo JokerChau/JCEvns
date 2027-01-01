@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jcevns"
+version = "0.1.0"
+description = "JCEvns：按 kit 管理 C/C++ 开发环境的命令行工具"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/JesseMaple/JCEvns"
+Repository = "https://github.com/JesseMaple/JCEvns"
+
+[project.scripts]
+jcevns = "jcevns.cli:main"
+
+[project.optional-dependencies]
+# 只有想自己把 JCEvns 打成独立可执行文件时才需要安装 PyInstaller。
+exe = ["pyinstaller>=6.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

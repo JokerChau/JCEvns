@@ -1,0 +1,144 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate tag against pyproject version
+        id: version
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          import pathlib
+          import sys
+          import tomllib
+
+          version = tomllib.loads(
+              pathlib.Path("pyproject.toml").read_text(encoding="utf-8")
+          )["project"]["version"]
+          tag = os.environ["GITHUB_REF_NAME"]
+          expected = f"v{version}"
+          if tag != expected:
+              sys.exit(f"标签 {tag} 与 pyproject.toml 版本 {version} 不一致，应为 {expected}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"version={version}\n")
+          print(f"准备发布版本 {version}")
+          PY
+
+  build-wheel:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build wheel
+        run: python scripts/build.py
+      - name: Smoke test wheel
+        shell: bash
+        run: |
+          python -m pip install --no-index result/*.whl
+          python -m jcevns --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jcevns-wheel
+          path: result/*.whl
+          if-no-files-found: error
+
+  build-exe:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows-x64
+            archive_glob: result/*.zip
+          - os: ubuntu-latest
+            target: linux-x64
+            archive_glob: result/*.tar.gz
+          - os: macos-latest
+            target: macos-arm64
+            archive_glob: result/*.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+      - name: Build standalone executable
+        run: python scripts/build_exe.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jcevns-${{ matrix.target }}
+          path: ${{ matrix.archive_glob }}
+          if-no-files-found: error
+
+  build-macos-intel:
+    # 可选：为 Intel Mac 额外构建 x64。失败不影响其他平台发布。
+    needs: prepare
+    runs-on: macos-15-intel
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+      - name: Build standalone executable
+        run: python scripts/build_exe.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jcevns-macos-x64
+          path: result/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs:
+      - prepare
+      - build-wheel
+      - build-exe
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: List release assets
+        run: find dist -maxdepth 1 -type f -printf '%f (%s bytes)\n' | sort
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.ref_name }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            echo "已更新已有 Release：$TAG"
+          else
+            gh release create "$TAG" dist/* \
+              --title "JCEvns $TAG" \
+              --generate-notes \
+              --verify-tag
+            echo "已创建 Release：$TAG"
+          fi
+
