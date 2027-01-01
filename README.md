@@ -425,3 +425,7 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 - Windows 上推荐使用 PowerShell 或 cmd；Git Bash 等 MSYS 环境下的 `use` 集成没有作为第一版目标，跨平台 POSIX shell 支持以 Linux/macOS 为准。
 - 独立可执行文件目前没有 Windows 代码签名 / Apple 开发者签名与公证，首次运行可能被 SmartScreen 或 Gatekeeper 提示；Linux 可执行文件的 glibc 兼容性取决于 GitHub 的 `ubuntu-latest` 构建环境。
 - 独立 exe 不包含任何编译器、Qt 或 kit 配置；每台新机器仍要安装自己的工具链并运行 `jcevns add`。
+
+## 开发交接
+
+后续开发者或 AI 接手前请读 [AGENTS.md](AGENTS.md)：里面有项目当前状态、开发规则、Shell 集成/编码的易错点、测试与发布流程、TODO 和本机交接信息。
