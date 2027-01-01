@@ -126,6 +126,8 @@ jobs:
     # 等可选的 Intel Mac 任务结束再汇总产物；它失败不阻止发布其它平台。
     if: ${{ always() && needs.prepare.result == 'success' && needs.build-wheel.result == 'success' && needs.build-exe.result == 'success' }}
     steps:
+      # gh release 需要在 Git 仓库上下文中运行；同时让生成 Release 时有仓库信息。
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -143,7 +145,6 @@ jobs:
           else
             gh release create "$TAG" dist/* \
               --title "JCEvns $TAG" \
-              --generate-notes \
-              --verify-tag
+              --generate-notes
             echo "已创建 Release：$TAG"
           fi
