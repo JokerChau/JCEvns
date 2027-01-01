@@ -45,6 +45,31 @@ class JcevnsArgumentParser(argparse.ArgumentParser):
         self.exit(2, f"参数错误：{_translate_argparse_error(message)}\n")
 
 
+def _ensure_console_encoding() -> None:
+    """避免非中文 Windows 用 cp1252 等编码输出中文时抛 UnicodeEncodeError。
+
+    GitHub Actions 的英文 Windows runner、以及被重定向的输出都会遇到这个
+    问题；编码不足以表示中文时切换到 UTF-8，其它情况只把错误改为替换。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        encoding = getattr(stream, "encoding", None) or "utf-8"
+        try:
+            "中文".encode(encoding)
+        except (UnicodeEncodeError, LookupError):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (ValueError, OSError):
+                pass
+        else:
+            try:
+                stream.reconfigure(errors="replace")
+            except (ValueError, OSError):
+                pass
+
+
 def build_parser() -> tuple[JcevnsArgumentParser, dict[str, argparse.ArgumentParser]]:
     epilog = (
         "示例：\n"
@@ -208,6 +233,7 @@ def build_parser() -> tuple[JcevnsArgumentParser, dict[str, argparse.ArgumentPar
 
 
 def main(argv: list[str] | None = None) -> int:
+    _ensure_console_encoding()
     parser, subcommands = build_parser()
     try:
         args = parser.parse_args(argv)
@@ -243,4 +269,3 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

@@ -9,6 +9,9 @@ permissions:
   contents: write
   actions: read
 
+env:
+  PYTHONUTF8: "1"
+
 jobs:
   prepare:
     runs-on: ubuntu-latest

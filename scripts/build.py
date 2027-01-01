@@ -17,12 +17,33 @@ import sys
 from pathlib import Path
 
 
+def _ensure_console_encoding() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        encoding = getattr(stream, "encoding", None) or "utf-8"
+        try:
+            "中文".encode(encoding)
+        except (UnicodeEncodeError, LookupError):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (ValueError, OSError):
+                pass
+        else:
+            try:
+                stream.reconfigure(errors="replace")
+            except (ValueError, OSError):
+                pass
+
+
 def _run(command: list[str]) -> int:
     print("运行：" + " ".join(command), flush=True)
     return subprocess.run(command).returncode
 
 
 def main() -> int:
+    _ensure_console_encoding()
     root = Path(__file__).resolve().parents[1]
     result_dir = root / "result"
     result_dir.mkdir(parents=True, exist_ok=True)
@@ -79,4 +100,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

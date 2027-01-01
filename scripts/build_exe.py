@@ -30,6 +30,26 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _ensure_console_encoding() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        encoding = getattr(stream, "encoding", None) or "utf-8"
+        try:
+            "中文".encode(encoding)
+        except (UnicodeEncodeError, LookupError):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (ValueError, OSError):
+                pass
+        else:
+            try:
+                stream.reconfigure(errors="replace")
+            except (ValueError, OSError):
+                pass
+
+
 def _platform_tag() -> str:
     """返回 windows-x64 / linux-x64 / macos-arm64 这样的平台标签。"""
     system = platform.system().lower()
@@ -58,6 +78,7 @@ def _package_version() -> str:
 
 
 def main() -> int:
+    _ensure_console_encoding()
     try:
         import PyInstaller  # noqa: F401
     except ImportError:
@@ -157,4 +178,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
