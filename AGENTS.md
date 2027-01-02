@@ -7,7 +7,7 @@
 - 名称：JCEvns（命令行入口 `jcevns`）。
 - 定位：按语言和 kit 管理开发环境（当前支持 C 和 Cpp；每个语言有自己的编译器 + 构建器 + 库目录），支持命令行当前终端切换、用户级持久环境、按语言的 IDE 预设和多语言同时生效。
 - 仓库：<https://github.com/JokerChau/JCEvns>
-- 当前版本：`0.4.0`；已发布 Release：`v0.4.0`（最新）、`v0.3.0`、`v0.2.0`、`v0.1.2`、`v0.1.1` 和旧的 `v0.1.0`。
+- 当前版本：`0.4.1`；已发布 Release：`v0.4.1`（最新）、`v0.4.0`、`v0.3.0`、`v0.2.0`、`v0.1.2`、`v0.1.1` 和旧的 `v0.1.0`。
 - 许可证：MIT，版权行为 `Copyright (c) 2027 JokerChau`。不要恢复 `JesseMaple`（旧仓库与旧链接已弃用）。
 - 主体语言：Python >= 3.10，无第三方运行依赖；PyInstaller 只在构建独立 exe 时使用。
 - 入口：`src/jcevns/cli.py` 的 `main()`；`python -m jcevns` 与安装后的 `jcevns` 命令等价。
@@ -47,6 +47,7 @@
 - 生成器兼容规则：NMake / JOM / Visual Studio 必须配 MSVC；MinGW / MSYS / Unix Makefiles 不能配 MSVC；Ninja 两者都可。显式 `--generator` 优先于自动判断，且仍要满足兼容规则。
 - MSVC 预设：不写 `CMAKE_C_COMPILER` / `CMAKE_CXX_COMPILER`（由 CMake 在环境中探测）；makefile 类生成器的 configure preset 和 build preset 都写入 vcvars64 的额外变量，`PATH` 追加 `$penv{PATH}`；Visual Studio 生成器不写 `CMAKE_MAKE_PROGRAM`、不写 `CMAKE_BUILD_TYPE`，build preset 带 `configuration: Debug/Release`。合并时只替换同名 configure / build preset，保留其它预设和其它字段（含用户自己的 buildPresets）。
 - Windows PATH 中每种语言的占位符（`%JCEVNS_C_PATH%` / `%JCEVNS_CPP_PATH%`）各只加入一次；切换时按本语言旧的 `JCEVNS_<LANG>_PATH` / `JCEVNS_<LANG>_CMAKE_PREFIX_PATH` 删除旧条目，再加入新条目，其它语言的条目保留。
+- 帮助与版本：`jcevns help`、`jcevns --help`、`jcevns -h` 或直接运行 `jcevns` 显示总帮助：必须列出全部命令，并说明 help 和 version 怎么用；`jcevns help <命令>`、`jcevns --help <命令>`、`jcevns <命令> --help`、`jcevns <命令> -h` 必须等价，显示该命令的用法、必填/可选参数、语言字段、规则和示例，**不能只给示例**。add / set 的语言字段说明由适配器声明动态生成。`--` 之后的 `--help` 属于子进程（例如 `jcevns run ... -- tool --help` 不能被拦截）。新增 `jcevns version` 子命令，输出与 `jcevns --version` 相同。
 - 上述都是用户确认过的语义。要改任何规则或提示语，先问用户。
 
 完整命令说明见 `README.md`。
@@ -70,6 +71,7 @@
 | `src/jcevns/shell_integration.py` | `init` 脚本、冻结 exe 识别、启动 shell |
 | `src/jcevns/global_env.py` | Windows 注册表、Linux/macOS 启动文件、每语言 `global-<lang>.sh` 与按语言 `global --clear` |
 | `src/jcevns/presets.py` | `CMakeUserPresets.json` 生成 / 合并 |
+| `src/jcevns/helptext.py` | 总帮助与分命令详细帮助（从适配器动态生成 add/set 的语言字段说明） |
 | `scripts/build.py` | 构建 wheel 到 `result/` |
 | `scripts/build_exe.py`、`scripts/entrypoint.py` | PyInstaller 独立 exe 与压缩包 |
 | `.github/workflows/release.yml` | push `v*` tag 时自动发布 |
@@ -113,7 +115,7 @@ py -m unittest discover -s tests -v
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-- 当前共 102 项；涉及 PowerShell 5.1 当前会话切换、伪造 winreg 写入、伪造 `vcvars64.bat` 捕获和假 VS 目录解析的测试只在 Windows 运行，bash/global 脚本测试在 Linux/macOS/Git Bash 可运行。`global --clear` 的 Windows 清理用假 winreg 测试，POSIX 清理用临时 home 与真实文件测试；`del` / `clear` 的确认交互用 mock input 测试，覆盖 y/Y/回车同意与其它输入取消。
+- 当前共 105 项；涉及 PowerShell 5.1 当前会话切换、伪造 winreg 写入、伪造 `vcvars64.bat` 捕获和假 VS 目录解析的测试只在 Windows 运行，bash/global 脚本测试在 Linux/macOS/Git Bash 可运行。`global --clear` 的 Windows 清理用假 winreg 测试，POSIX 清理用临时 home 与真实文件测试；`del` / `clear` 的确认交互用 mock input 测试，覆盖 y/Y/回车同意与其它输入取消；帮助测试覆盖总帮助内容、所有帮助入口等价、version 子命令和 run 的 `--` 后 `--help` 交给子进程。
 - 测试必须通过 `JCEVNS_CONFIG_DIR` 隔离配置；不要读取或修改真实用户配置、用户环境变量或真实注册表。Windows 注册表写入用假 `winreg` 测试。
 - 修改行为至少补相应单元测试；涉及真实 Shell、真实编译器、真实 CMake 的改动要说明手工验证结果。
 
@@ -126,7 +128,7 @@ py scripts\build_exe.py
 
 - `result/` 是本地构建目录，已被 `.gitignore` 忽略；不要提交里面的 wheel/exe/zip。
 - wheel 构建也支持 `pip wheel`；exe 构建需要 `pip install ".[exe]"`（PyInstaller）。PyInstaller 必须在目标平台上运行，不能交叉编译。
-- 2027-01-02 时本机 `result/` 有 `jcevns-0.4.0-py3-none-any.whl`、`jcevns.exe`、`jcevns-0.4.0-windows-x64.zip`（Windows 本机构建）。
+- 2027-01-02 时本机 `result/` 有 `jcevns-0.4.1-py3-none-any.whl`、`jcevns.exe`、`jcevns-0.4.1-windows-x64.zip`（Windows 本机构建）。
 
 自动发布：
 
@@ -137,7 +139,7 @@ py scripts\build_exe.py
 - 工作流权限：`contents: write`、`actions: read`。Release 由 `gh release create` / `gh release upload --clobber` 创建或更新。
 - 版本号要同时修改 `pyproject.toml` 和 `src/jcevns/__init__.py`，并按需同步 README 中带版本号的例子。不要在成功发布后移动已有 tag；新版本用新 tag。
 - 正常发布流程：提交并推送 `main` → 创建 `vX.Y.Z` tag 并推送 → 等 Actions 全部成功 → 检查 Release 资产。
-- v0.1.0 发布历史中有多次失败运行（中文编码、Release job 缺 checkout），最终已在 v0.1.0 修复并成功；v0.1.1 更新了 LICENSE 版权；v0.1.2 增加了 mingw32-make / make / gmake 构建器支持；v0.2.0 增加了完整 MSVC 支持（vcvars64 环境、额外变量切换清理）与 NMake / JOM / MSYS Makefiles / Visual Studio 生成器、显式 `--generator` 和 build presets；v0.3.0 增加了 `global --clear` 持久环境清理命令；v0.4.0 把 C/Cpp 拆成独立语言，命令改用语言位置参数，配置升级到 schema v2，环境变量改为 `JCEVNS_<LANG>_*` 前缀，支持多语言共存和 `del`/`clear` 的语言过滤与 y/n 确认。
+- v0.1.0 发布历史中有多次失败运行（中文编码、Release job 缺 checkout），最终已在 v0.1.0 修复并成功；v0.1.1 更新了 LICENSE 版权；v0.1.2 增加了 mingw32-make / make / gmake 构建器支持；v0.2.0 增加了完整 MSVC 支持（vcvars64 环境、额外变量切换清理）与 NMake / JOM / MSYS Makefiles / Visual Studio 生成器、显式 `--generator` 和 build presets；v0.3.0 增加了 `global --clear` 持久环境清理命令；v0.4.0 把 C/Cpp 拆成独立语言，命令改用语言位置参数，配置升级到 schema v2，环境变量改为 `JCEVNS_<LANG>_*` 前缀，支持多语言共存和 `del`/`clear` 的语言过滤与 y/n 确认；v0.4.1 重做帮助系统（总帮助列全部命令和 help/version 用法，分命令帮助说明必填/可选/语言字段/规则/示例，`help 命令`、`--help 命令`、`命令 --help`、`命令 -h` 等价）并新增 `jcevns version` 子命令。
 
 ## 8. 已知限制 / TODO
 

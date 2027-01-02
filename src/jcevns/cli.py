@@ -20,6 +20,7 @@ from .commands import (
     cmd_use,
 )
 from .errors import JcevnsError
+from .helptext import COMMAND_NAMES, render_command_help, render_general_help
 from .languages import language_tokens, supported_language_names
 
 
@@ -295,32 +296,90 @@ def build_parser() -> tuple[JcevnsArgumentParser, dict[str, argparse.ArgumentPar
     p.add_argument("topic", nargs="?", metavar="COMMAND", help="要查看帮助的命令名")
     p.set_defaults(func=None)
 
+    # ---- version -----------------------------------------------------------
+    p = add_sub("version", "显示 Jcevns 版本号")
+    p.set_defaults(func=None)
+
     return parser, subcommands
+
+
+def _help_request(argv: list[str]) -> tuple[str, str | None] | None:
+    """判断这次调用是不是 help 请求。
+
+    返回 ("general", None) 表示总帮助，("command", 名称) 表示命令帮助；
+    返回 None 表示走正常命令解析。支持：
+      jcevns help / jcevns help add
+      jcevns --help [add] / jcevns -h [add]
+      jcevns add --help / jcevns add -h
+    ``--`` 之后的 --help 属于子进程命令，不能拦截（例如 jcevns run ... -- tool --help）。
+    """
+    if argv and argv[0] == "help":
+        if len(argv) == 1:
+            return ("general", None)
+        topic = argv[1]
+        if topic in ("-h", "--help"):
+            return ("command", "help")
+        return ("command", topic)
+
+    if argv and argv[0] in ("-h", "--help"):
+        if len(argv) >= 2 and not argv[1].startswith("-"):
+            return ("command", argv[1])
+        return ("general", None)
+
+    for index, token in enumerate(argv):
+        if token == "--":
+            break
+        if token in ("-h", "--help"):
+            for before in argv[:index]:
+                if before in COMMAND_NAMES:
+                    return ("command", before)
+            return ("general", None)
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:
     _ensure_console_encoding()
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+
+    help_request = _help_request(raw_args)
+    if help_request is not None:
+        kind, topic = help_request
+        if kind == "general":
+            sys.stdout.write(render_general_help(__version__))
+            return 0
+        assert topic is not None
+        text = render_command_help(topic, __version__)
+        if text is None:
+            print(f"未知命令：{topic}（用 jcevns help 查看全部命令）", file=sys.stderr)
+            return 1
+        sys.stdout.write(text)
+        return 0
+
     parser, subcommands = build_parser()
     try:
-        args = parser.parse_args(argv)
+        args = parser.parse_args(raw_args)
     except SystemExit as exc:
         # argparse 的 -h / --version / 参数错误都会走到这里。
         code = exc.code
         return code if isinstance(code, int) else (0 if code is None else 1)
 
     if args.command is None:
-        parser.print_help()
+        sys.stdout.write(render_general_help(__version__))
         return 0
 
     if args.command == "help":
         if args.topic is None:
-            parser.print_help()
+            sys.stdout.write(render_general_help(__version__))
             return 0
-        target = subcommands.get(args.topic)
-        if target is None:
+        text = render_command_help(args.topic, __version__)
+        if text is None:
             print(f"未知命令：{args.topic}", file=sys.stderr)
             return 1
-        target.print_help()
+        sys.stdout.write(text)
+        return 0
+
+    if args.command == "version":
+        print(f"jcevns {__version__}")
         return 0
 
     try:

@@ -589,27 +589,106 @@ class HelpAndArgparseTests(CommandTestBase):
     def test_help_commands(self) -> None:
         code, out, _ = run_cli(["help"])
         self.assertEqual(code, 0)
-        for command in ("add", "set", "del", "clear", "use", "global", "init", "shell", "run"):
+        for command in (
+            "add", "set", "del", "clear", "use", "global",
+            "init", "shell", "run", "help", "version",
+        ):
             self.assertIn(command, out)
+        self.assertIn("help 和 version 怎么用", out)
+        self.assertIn("jcevns --version", out)
+        self.assertIn("jcevns help <命令>", out)
+        code2, out2, _ = run_cli(["--help"])
+        self.assertEqual(code2, 0)
+        self.assertEqual(out2, out)
+        code3, out3, _ = run_cli(["-h"])
+        self.assertEqual(code3, 0)
+        self.assertEqual(out3, out)
+        code4, out4, _ = run_cli([])
+        self.assertEqual(code4, 0)
+        self.assertEqual(out4, out)
+
         code, out, _ = run_cli(["help", "add"])
         self.assertEqual(code, 0)
         self.assertIn("LANG", out)
         self.assertIn("--constructor", out)
         self.assertIn("--library", out)
         self.assertNotIn("--language", out)
+        self.assertIn("必选参数", out)
+        self.assertIn("必填字段", out)
+        self.assertIn("可选字段", out)
+        self.assertIn("同一语言内不能重复", out)
         code, out, _ = run_cli(["help", "set"])
         self.assertEqual(code, 0)
         self.assertIn("--new-name", out)
+        self.assertIn("以下字段全部可选", out)
+        self.assertIn("不能改语言", out)
         code, out, _ = run_cli(["help", "global"])
         self.assertEqual(code, 0)
         self.assertIn("--clear", out)
         self.assertIn("--language", out)
+        self.assertIn("写入模式", out)
+        self.assertIn("清理模式", out)
         code, out, _ = run_cli(["help", "del"])
         self.assertEqual(code, 0)
         self.assertIn("--language", out)
+        self.assertIn("作用范围", out)
+        self.assertIn("确认规则", out)
+        self.assertIn("不提供 --yes", out)
+        code, out, _ = run_cli(["help", "clear"])
+        self.assertEqual(code, 0)
+        self.assertIn("保留 kit 名字和原语言", out)
+        self.assertIn("作用范围", out)
+        code, out, _ = run_cli(["help", "use"])
+        self.assertEqual(code, 0)
+        self.assertIn("--ide", out)
+        self.assertIn("必选参数", out)
+        self.assertIn("可选参数", out)
         code, _, err = run_cli(["help", "nope"])
         self.assertEqual(code, 1)
         self.assertIn("未知命令：nope", err)
+        code, _, err = run_cli(["--help", "nope"])
+        self.assertEqual(code, 1)
+        self.assertIn("未知命令：nope", err)
+
+    def test_all_help_entry_forms_are_equivalent(self) -> None:
+        for command in (
+            "add", "set", "del", "clear", "use", "global",
+            "init", "shell", "run", "help", "version",
+        ):
+            code_a, out_a, err_a = run_cli(["help", command])
+            code_b, out_b, err_b = run_cli(["--help", command])
+            code_c, out_c, err_c = run_cli([command, "--help"])
+            code_d, out_d, err_d = run_cli([command, "-h"])
+            self.assertEqual((code_a, code_b, code_c, code_d), (0, 0, 0, 0), command)
+            self.assertEqual(err_a + err_b + err_c + err_d, "", command)
+            self.assertEqual(out_a, out_b, command)
+            self.assertEqual(out_b, out_c, command)
+            self.assertEqual(out_c, out_d, command)
+
+    def test_version_command_equals_version_flag(self) -> None:
+        code_a, out_a, err_a = run_cli(["version"])
+        code_b, out_b, err_b = run_cli(["--version"])
+        self.assertEqual(code_a, 0, err_a)
+        self.assertEqual(code_b, 0, err_b)
+        self.assertEqual(out_a, out_b)
+        self.assertRegex(out_a, r"^jcevns \d+\.\d+\.\d+\n$")
+
+    def test_help_after_separator_goes_to_child_command(self) -> None:
+        self.add_kit()
+        marker = self.tmp / "child-help.txt"
+        child_code = (
+            "import pathlib; "
+            f"pathlib.Path({str(marker)!r}).write_text('child-ok', encoding='utf-8')"
+        )
+        code, out, err = run_cli(
+            [
+                "run", "cpp", "kit", "--",
+                sys.executable, "-c", child_code, "--help",
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(marker.read_text(encoding="utf-8"), "child-ok")
+        self.assertNotIn("用法：", out)
 
     def test_missing_required_arguments_chinese(self) -> None:
         code, out, err = run_cli(["add", "C"])
@@ -624,7 +703,8 @@ class HelpAndArgparseTests(CommandTestBase):
     def test_no_args_prints_help(self) -> None:
         code, out, _ = run_cli([])
         self.assertEqual(code, 0)
-        self.assertIn("usage: jcevns", out)
+        self.assertIn("用法：", out)
+        self.assertIn("可用命令：", out)
 
 
 class GlobalCommandTests(CommandTestBase):

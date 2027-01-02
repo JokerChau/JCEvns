@@ -21,11 +21,11 @@ JCEvns 是纯 Python 项目，没有第三方运行依赖，不需要编译 C/C+
 在 Releases 页面下载 `jcevns-<版本>-py3-none-any.whl`，然后在下载目录执行：
 
 ```powershell
-py -m pip install --no-index "jcevns-0.4.0-py3-none-any.whl"
+py -m pip install --no-index "jcevns-0.4.1-py3-none-any.whl"
 ```
 
 ```sh
-python3 -m pip install --no-index jcevns-0.4.0-py3-none-any.whl
+python3 -m pip install --no-index jcevns-0.4.1-py3-none-any.whl
 ```
 
 `--no-index` 表示不访问网络索引；wheel 没有依赖，所以可以在离线环境安装。安装后如果 Python 的 `Scripts`（Windows）或 `bin` 目录在 PATH 里，可以直接写 `jcevns ...`；否则用 `py -m jcevns ...` 或 `python3 -m jcevns ...`。
@@ -95,7 +95,8 @@ jcevns run cpp myEnv -- g++ --version
 
 | 命令 | 作用 |
 |---|---|
-| `jcevns help [命令]` | 看总帮助或某个命令的帮助 |
+| `jcevns help [命令]` | 显示总帮助（全部命令和 help/version 用法）或某个命令的详细帮助 |
+| `jcevns version` | 显示版本号（等同于 `jcevns --version`） |
 | `jcevns add LANG ...` | 在指定语言下添加一套 kit，写入配置文件 |
 | `jcevns set LANG ...` | 修改该语言下已有 kit 的字段或改名字 |
 | `jcevns del [--language LANG] [--all] KIT...` | 从配置里删除 kit（先列名单并询问 y/n） |
@@ -106,6 +107,14 @@ jcevns run cpp myEnv -- g++ --version
 | `jcevns init SHELL` | 输出 shell 集成脚本（辅助命令） |
 | `jcevns shell LANG KIT` | 打开一个已加载 kit 的新终端（辅助命令） |
 | `jcevns run LANG KIT -- 命令...` | 临时用 kit 的环境运行一条命令（辅助命令） |
+
+### 帮助与版本
+
+- 运行 `jcevns help`、`jcevns --help`、`jcevns -h` 或直接运行 `jcevns`：显示总帮助，列出全部可用命令，并说明 `help` 和 `version` 怎么用。
+- `jcevns help add`、`jcevns --help add`、`jcevns add --help`、`jcevns add -h` 都显示 `add` 的完整说明：用法、必填参数、可选参数、语言字段、规则和示例；其它命令同理，都有必填/可选和规则说明，不只是示例。
+- `jcevns version` 或 `jcevns --version` 显示版本号。
+- `add` / `set` 的语言字段说明由语言适配器的声明生成；以后接入新语言时会自动显示该语言的字段。
+- `jcevns run LANG KIT -- 命令 --help` 中 `--` 之后的参数原样交给子进程，不会被 Jcevns 当成自己的帮助请求。
 
 ### add
 
@@ -330,22 +339,22 @@ eval "$('/opt/jcevns/jcevns' init zsh)"
 
 ### 发布一个新版本
 
-1. 把 `pyproject.toml` 里的 `[project].version` 改成新版本，例如 `0.4.0`，提交并推送到 `main`；
+1. 把 `pyproject.toml` 里的 `[project].version` 改成新版本，例如 `0.4.1`，提交并推送到 `main`；
 2. 打 tag 并推送：
 
 ```powershell
-git tag v0.4.0
-git push origin v0.4.0
+git tag v0.4.1
+git push origin v0.4.1
 ```
 
 tag 推送后 GitHub Actions 自动构建并发布。Release 中预期包含：
 
 ```text
-jcevns-0.4.0-py3-none-any.whl
-jcevns-0.4.0-windows-x64.zip
-jcevns-0.4.0-linux-x64.tar.gz
-jcevns-0.4.0-macos-arm64.tar.gz
-jcevns-0.4.0-macos-x64.tar.gz      # 可选 Intel Mac，构建成功时才有
+jcevns-0.4.1-py3-none-any.whl
+jcevns-0.4.1-windows-x64.zip
+jcevns-0.4.1-linux-x64.tar.gz
+jcevns-0.4.1-macos-arm64.tar.gz
+jcevns-0.4.1-macos-x64.tar.gz      # 可选 Intel Mac，构建成功时才有
 ```
 
 ### 下载独立可执行文件后怎么用
@@ -437,6 +446,7 @@ Windows 的 `global` 不直接改这些实际目录，而是让用户 PATH 里�
 | `src/jcevns/shell_integration.py` | PowerShell / POSIX 集成脚本与启动 shell |
 | `src/jcevns/global_env.py` | Windows 注册表、Linux/macOS 启动文件、每语言 `global-<lang>.sh` 与 `global --clear` |
 | `src/jcevns/presets.py` | `CMakeUserPresets.json` 生成、合并、原子写入 |
+| `src/jcevns/helptext.py` | 总帮助与分命令详细帮助（必填/可选参数、语言字段、规则、示例） |
 | `scripts/build.py` | 用 pip 构建 wheel 到 `result/` |
 | `scripts/build_exe.py`、`scripts/entrypoint.py` | 用 PyInstaller 构建当前平台的独立可执行文件并打包到 `result/` |
 | `.github/workflows/release.yml` | push `v*` tag 时构建 wheel 和 Windows / Linux / macOS exe 并发布 GitHub Release |
@@ -465,6 +475,7 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 
 - 配置 JSON（version 2，按语言嵌套）读写与原子保存、旧 version 1 拒绝、kit 名称校验、路径规范化；
 - `add` / `set` / `del` / `clear` / `help` 的全部规则：语言位置参数、大小写不敏感、C/Cpp 同名 kit 共存、同语言重名拒绝、语言创建后不可改；
+- 帮助与版本：总帮助列出全部命令和 help/version 用法；`help 命令`、`--help 命令`、`命令 --help`、`命令 -h` 输出一致；`version` 等同 `--version`；`run ... -- 命令 --help` 不被拦截；
 - `del` / `clear` 的 `--language` 与 `--all` 四种组合、名单显示、`y`/`Y`/回车同意、`n`/`N`/其它输入取消、名字不存在时不询问且不改配置；
 - 编译器、构建器、库目录识别（GCC/MinGW、Clang、MSVC 的 VS 目录形态与 `vcvars64` 定位；Ninja、mingw32-make、make/gmake、nmake、jom、MSBuild；MSYS 路径映射）；
 - MSVC 环境捕获（Windows 下用伪造的 `vcvars64.bat` 验证干净基准环境与变量解析）；
@@ -476,7 +487,7 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 - 本机 Windows PowerShell 5.1 的 `jcevns use` 集成（实际启动 PowerShell 验证变量已进入当前会话）。
 - 冻结 exe 模式下 `init powershell` / `init bash` 直接调用 exe 而不是 `python -m jcevns`。
 
-当前自动化测试共 102 项（在本机 Python 3.15 + Windows PowerShell 5.1 + Git Bash 下全部通过）。
+当前自动化测试共 105 项（在本机 Python 3.15 + Windows PowerShell 5.1 + Git Bash 下全部通过）。
 
 额外手工验证：在本机用 PyInstaller 6.22.3 打了 Windows x64 exe，独立 exe 的 `init powershell`、`use`、`run ... -- g++ --version` 都成功。Linux / macOS 的 exe 由 GitHub Actions 在各自 runner 上构建。
 
