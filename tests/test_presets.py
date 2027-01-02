@@ -69,11 +69,28 @@ class PresetTests(unittest.TestCase):
         for preset in presets:
             self.assertNotIn("CMAKE_PREFIX_PATH", preset["cacheVariables"])
 
-    def test_non_ninja_constructor_is_todo(self) -> None:
-        make = make_executable(self.tmp / "make.exe")
+    def test_make_constructors_are_supported(self) -> None:
         info = resolve_compiler(self.kit.compiler)
-        with self.assertRaisesRegex(JcevnsError, "只支持 Ninja"):
-            build_configure_presets(self.kit, info, make)
+        suffix = ".exe" if os.name == "nt" else ""
+        cases = [
+            (f"mingw32-make{suffix}", "MinGW Makefiles"),
+            (f"make{suffix}", "MinGW Makefiles" if os.name == "nt" else "Unix Makefiles"),
+            (f"gmake{suffix}", "MinGW Makefiles" if os.name == "nt" else "Unix Makefiles"),
+        ]
+        for name, expected_generator in cases:
+            constructor = make_executable(self.tmp / name)
+            presets = build_configure_presets(self.kit, info, constructor)
+            for preset in presets:
+                self.assertEqual(preset["generator"], expected_generator)
+                self.assertEqual(
+                    preset["cacheVariables"]["CMAKE_MAKE_PROGRAM"], str(constructor)
+                )
+
+    def test_unknown_constructor_is_rejected(self) -> None:
+        unknown = make_executable(self.tmp / "custom-builder.exe")
+        info = resolve_compiler(self.kit.compiler)
+        with self.assertRaisesRegex(JcevnsError, "无法识别这个构建器"):
+            build_configure_presets(self.kit, info, unknown)
 
     def test_merge_preserves_other_presets_and_replaces_same_name(self) -> None:
         info = resolve_compiler(self.kit.compiler)
@@ -196,4 +213,3 @@ class PresetTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

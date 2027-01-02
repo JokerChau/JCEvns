@@ -1,6 +1,6 @@
 # JCEvns
 
-JCEvns 是一个 C/C++ 开发环境切换工具：把**编译器 + 构建器（Ninja）+ 库目录（如 Qt）**记成一套配置（下称 kit），用一条命令在终端里切换；同一套 kit 也能生成 `CMakeUserPresets.json` 给 IDE 和 CMake 使用。
+JCEvns 是一个 C/C++ 开发环境切换工具：把**编译器 + 构建器（Ninja、mingw32-make 等）+ 库目录（如 Qt）**记成一套配置（下称 kit），用一条命令在终端里切换；同一套 kit 也能生成 `CMakeUserPresets.json` 给 IDE 和 CMake 使用。
 
 当前实现为第一版：C/C++ 支持 MinGW / GCC 与 Clang 系工具链；MSVC、其它语言和 fish shell 等留了明确的 TODO 扩展点。
 
@@ -21,11 +21,11 @@ JCEvns 是纯 Python 项目，没有第三方运行依赖，不需要编译 C/C+
 在 Releases 页面下载 `jcevns-<版本>-py3-none-any.whl`，然后在下载目录执行：
 
 ```powershell
-py -m pip install --no-index "jcevns-0.1.1-py3-none-any.whl"
+py -m pip install --no-index "jcevns-0.1.2-py3-none-any.whl"
 ```
 
 ```sh
-python3 -m pip install --no-index jcevns-0.1.1-py3-none-any.whl
+python3 -m pip install --no-index jcevns-0.1.2-py3-none-any.whl
 ```
 
 `--no-index` 表示不访问网络索引；wheel 没有依赖，所以可以在离线环境安装。安装后如果 Python 的 `Scripts`（Windows）或 `bin` 目录在 PATH 里，可以直接写 `jcevns ...`；否则用 `py -m jcevns ...` 或 `python3 -m jcevns ...`。
@@ -88,7 +88,7 @@ jcevns use myCEnv
 jcevns run myCEnv -- g++ --version
 ```
 
-`--compiler` 可以给编译器根目录（含 `bin\`）、`bin` 目录或 `g++.exe`/`gcc.exe`/`clang++.exe`/`clang.exe` 本身；`--constructor` 可以给 `ninja.exe` 或包含它的目录。配置里最终统一保存可执行文件的完整路径。
+`--compiler` 可以给编译器根目录（含 `bin\`）、`bin` 目录或 `g++.exe`/`gcc.exe`/`clang++.exe`/`clang.exe` 本身；`--constructor` 可以给 `ninja.exe`、`mingw32-make.exe`、`make.exe`/`gmake.exe`，或包含这些构建器的目录。配置里最终统一保存可执行文件的完整路径。
 
 ## 命令
 
@@ -155,9 +155,9 @@ jcevns use KIT --ide
 `use KIT --ide` 会在**当前工作目录**生成或合并 `CMakeUserPresets.json`：
 
 - 为这套 kit 生成 `<kit>-debug`、`<kit>-release` 两个 configure preset（前缀是 `jcevns-`，即 `jcevns-<kit>-debug` / `jcevns-<kit>-release`）；
-- 写入编译器绝对路径、Ninja 的 `CMAKE_MAKE_PROGRAM`、库目录的 `CMAKE_PREFIX_PATH`、`CMAKE_EXPORT_COMPILE_COMMANDS=ON`；
+- 写入编译器绝对路径、构建器的 `CMAKE_MAKE_PROGRAM`、库目录的 `CMAKE_PREFIX_PATH`、`CMAKE_EXPORT_COMPILE_COMMANDS=ON`；
 - 只覆盖同名预设，保留文件里其他人或其它 kit 的预设；
-- 当前只支持 Ninja 构建器和 C/C++ 语言，其它构建器生成预设时会提示仍在开发中。
+- 按构建器自动选择 CMake 生成器：`ninja` → `Ninja`，`mingw32-make` → `MinGW Makefiles`，`make`/`gmake` → Windows 下 `MinGW Makefiles`、类 Unix 下 `Unix Makefiles`。目前只支持 C/C++ 语言。
 
 > 原计划里写的文件名是 `CMakeUserPresets.txt`，但 CMake 只识别 `CMakeUserPresets.json`；这里按 CMake 的实际要求使用 `.json`。
 
@@ -306,7 +306,7 @@ jcevns-0.2.0-macos-x64.tar.gz      # 可选 Intel Mac，构建成功时才有
 - **Linux**：下载 `linux-x64.tar.gz`，解压后 `chmod +x jcevns`（tar 通常已保留权限），运行 `./jcevns ...`；在 `~/.bashrc` 中用 exe 路径执行 `init bash`。
 - **macOS**：按 CPU 选择 `macos-arm64`（Apple Silicon）或 `macos-x64`（Intel），解压后运行；由于还没有 Apple 开发者签名，首次运行可能需要右键“打开”，或执行 `xattr -dr com.apple.quarantine jcevns` 去掉下载隔离标记。
 - Linux 可执行文件由 GitHub 的 `ubuntu-latest` 构建，目标机器的 glibc 需要不低于构建环境；老系统建议在目标机自行运行 `scripts/build_exe.py`。
-- 独立可执行文件**只包含 JCEvns 工具本身**，不包含编译器、Qt、Ninja 或 kit 配置。新机器仍然要先用自己的路径执行 `jcevns add`。
+- 独立可执行文件**只包含 JCEvns 工具本身**，不包含编译器、构建器（Ninja、mingw32-make 等）、Qt 或 kit 配置。新机器仍然要先用自己的路径执行 `jcevns add`。
 
 ## 环境变量与 PATH 规则
 
@@ -383,7 +383,7 @@ Windows 的 `global` 不直接改这些实际目录，而是让用户 PATH 里�
 - 在 `languages.py` 注册新语言，并实现对应环境 / 预设规则；
 - 在 `compilers.py` 增加 MSVC（vcvars、INCLUDE/LIB）或其它编译器家族；
 - 在 `environment.py` 增加 Linux/macOS 动态库运行时路径；
-- 在 `presets.py` 增加 Ninja 之外的 CMake 生成器；
+- 在 `compilers.py` / `presets.py` 增加 NMake、JOM、MSYS Makefiles、Visual Studio 等 CMake 生成器；
 - 在 `shell_integration.py` / `global_env.py` 增加 fish 等 shell。
 
 ## 测试
@@ -402,7 +402,7 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 
 - 配置 JSON 读写与原子保存、kit 名称校验、路径规范化；
 - `add` / `set` / `del` / `clear` / `help` 的全部规则；
-- 编译器、构建器、库目录识别（GCC/MinGW、Clang；MSVC 应提示仍在开发中）；
+- 编译器、构建器、库目录识别（GCC/MinGW、Clang；Ninja、mingw32-make、make/gmake；MSVC 应提示仍在开发中）；
 - PATH 与 `CMAKE_PREFIX_PATH` 切换时清理旧 kit、保留用户条目；
 - `CMakeUserPresets.json` 的生成、合并、版本校验与不覆盖其它预设；
 - Windows `global` 的注册表写入计划，以及写入 / 删除流程（用假 winreg 模拟，不触碰真实用户环境）；
@@ -410,7 +410,7 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 - 本机 Windows PowerShell 5.1 的 `jcevns use` 集成（实际启动 PowerShell 验证变量已进入当前会话）。
 - 冻结 exe 模式下 `init powershell` / `init bash` 直接调用 exe 而不是 `python -m jcevns`。
 
-当前自动化测试共 66 项（在本机 Python 3.15 + Windows PowerShell 5.1 + Git Bash 下全部通过）。
+当前自动化测试共 69 项（在本机 Python 3.15 + Windows PowerShell 5.1 + Git Bash 下全部通过）。
 
 额外手工验证：在本机用 PyInstaller 6.22.3 打了 Windows x64 exe，独立 exe 的 `init powershell`、`use`、`run ... -- g++ --version` 都成功。Linux / macOS 的 exe 由 GitHub Actions 在各自 runner 上构建。
 
@@ -418,7 +418,7 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 
 - 语言：目前只支持 C/C++；Java、Python、Rust、Go、C# 等注册为“仍在开发中”。
 - 编译器：支持 MinGW/GCC 与 Clang/llvm-mingw；MSVC 的 `cl.exe` 会明确提示仍在开发中（需要 `vcvars64.bat`、`INCLUDE`/`LIB`、Windows SDK）。
-- CMake 预设目前只支持 Ninja 生成器；其它构建器可以存进 kit 并用于 PATH / shell / run，但 `--ide` 尚不支持。
+- CMake 预设支持 Ninja、MinGW Makefiles、Unix Makefiles（对应 ninja、mingw32-make、make/gmake）；NMake、JOM、MSYS Makefiles、Visual Studio 生成器等仍未实现（`presets.py` 中有 TODO）。
 - 目前只生成 Debug / Release 两个 configure preset，没有 build preset。
 - Linux/macOS 的 `global` 只处理 bash / zsh 启动文件；fish 和 Linux/macOS 下的 PowerShell 持久化尚未实现。
 - Linux/macOS 尚未自动设置 `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH`；Qt 运行时依赖目前优先通过 PATH（Windows）或 CMake 预设解决。

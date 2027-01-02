@@ -9,7 +9,7 @@ from typing import Any, Sequence
 
 from .compilers import (
     CompilerInfo,
-    is_ninja_constructor,
+    cmake_generator_for_builder,
     resolve_compiler,
     resolve_constructor,
     sibling_compilers,
@@ -37,11 +37,13 @@ def build_configure_presets(
     constructor: Path,
 ) -> list[dict[str, Any]]:
     """构造 Debug / Release 两个 configure preset。"""
-    if not is_ninja_constructor(constructor):
-        # TODO: 可扩展：按构建器类型识别 CMake 生成器（如 Ninja Multi-Config、
-        # Unix Makefiles、VS 生成器），或允许 kit 额外保存 generator 字段。
+    generator = cmake_generator_for_builder(constructor)
+    if generator is None:
+        # TODO: 可扩展：按构建器类型支持 NMake / JOM / Visual Studio 生成器，
+        # 或允许 kit 额外保存 generator 字段。
         raise JcevnsError(
-            "生成 CMake 预设目前只支持 Ninja 构建器；其它构建器仍在开发中"
+            "无法识别这个构建器，无法生成 CMake 预设（支持 ninja、"
+            f"mingw32-make、make、gmake）：{constructor}"
         )
 
     c_compiler, cxx_compiler = sibling_compilers(compiler)
@@ -67,7 +69,7 @@ def build_configure_presets(
             {
                 "name": names[key],
                 "displayName": f"{kit.name} {build_type} (JCEvns)",
-                "generator": "Ninja",
+                "generator": generator,
                 "binaryDir": f"${{sourceDir}}/out/build/{names[key]}",
                 "cacheVariables": cache_variables,
             }
@@ -164,4 +166,3 @@ def write_cmake_user_presets(project_dir: Path, kit: Kit) -> Path:
             pass
         raise JcevnsError(f"写入 {target} 失败：{exc}") from exc
     return target
-

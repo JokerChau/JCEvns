@@ -122,7 +122,7 @@ def build_parser() -> tuple[JcevnsArgumentParser, dict[str, argparse.ArgumentPar
     )
     p.add_argument(
         "--constructor", "-b", required=True, metavar="PATH",
-        help="构建器（ninja.exe）或包含 ninja 的目录",
+        help="构建器可执行文件（ninja.exe、mingw32-make.exe、make.exe 等）或包含它的目录",
     )
     p.add_argument(
         "--library", "-L", nargs="*", action="extend", default=None, metavar="PATH",

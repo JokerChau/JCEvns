@@ -11,6 +11,8 @@ from pathlib import Path
 from _support import make_executable, make_library, make_toolchain
 
 from jcevns.compilers import (
+    classify_builder,
+    cmake_generator_for_builder,
     is_ninja_constructor,
     normalize_libraries,
     resolve_compiler,
@@ -158,10 +160,39 @@ class CompilerTests(TempDirTest):
         make = make_executable(self.tmp / "make.exe")
         self.assertEqual(resolve_constructor(str(make)), make)
         self.assertFalse(is_ninja_constructor(make))
-        with self.assertRaisesRegex(JcevnsError, "找不到 ninja"):
-            resolve_constructor(str(self.tmp))
+        empty_dir = self.tmp / "no-builder-dir"
+        empty_dir.mkdir()
+        with self.assertRaisesRegex(JcevnsError, "找不到受支持的构建器"):
+            resolve_constructor(str(empty_dir))
         with self.assertRaisesRegex(JcevnsError, "构建器路径不存在"):
             resolve_constructor(str(self.tmp / "missing-ninja"))
+
+    def test_constructor_directory_supports_mingw_make(self) -> None:
+        suffix = ".exe" if os.name == "nt" else ""
+        make_dir = self.tmp / "make-bin"
+        make_dir.mkdir()
+        mingw_make = make_executable(make_dir / f"mingw32-make{suffix}")
+        make = make_executable(make_dir / f"make{suffix}")
+        # 同目录同时存在时，Windows 优先 mingw32-make；类 Unix 优先 make。
+        expected = make if os.name != "nt" else mingw_make
+        self.assertEqual(resolve_constructor(str(make_dir)), expected)
+
+    def test_builder_classification_and_generators(self) -> None:
+        suffix = ".exe" if os.name == "nt" else ""
+        cases = [
+            ("ninja", "ninja", "Ninja"),
+            ("ninja-build", "ninja", "Ninja"),
+            ("mingw32-make", "mingw-make", "MinGW Makefiles"),
+            ("make", "make", "MinGW Makefiles" if os.name == "nt" else "Unix Makefiles"),
+            ("gmake", "make", "MinGW Makefiles" if os.name == "nt" else "Unix Makefiles"),
+        ]
+        for name, kind, generator in cases:
+            path = make_executable(self.tmp / f"{name}{suffix}")
+            self.assertEqual(classify_builder(path), kind, name)
+            self.assertEqual(cmake_generator_for_builder(path), generator, name)
+        unknown = make_executable(self.tmp / f"custom-builder{suffix}")
+        self.assertIsNone(classify_builder(unknown))
+        self.assertIsNone(cmake_generator_for_builder(unknown))
 
     def test_libraries_normalize(self) -> None:
         lib_a = make_library(self.tmp, "lib-a")
@@ -188,4 +219,3 @@ class LanguageTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

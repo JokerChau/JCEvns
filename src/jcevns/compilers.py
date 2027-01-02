@@ -160,17 +160,22 @@ def resolve_compiler(path_value: str) -> CompilerInfo:
 
 
 def resolve_constructor(path_value: str) -> Path:
-    """识别构建器路径（如 ninja.exe 或包含它们的目录）。"""
+    """识别构建器路径（可执行文件，或包含受支持构建器的目录）。"""
     path = to_absolute_path(path_value)
     if not path.exists():
         raise JcevnsError(f"构建器路径不存在：{path}")
 
     if path.is_dir():
-        for name in (f"ninja{_exe_suffix()}", f"ninja-build{_exe_suffix()}"):
+        # 同一目录里有多个构建器时，按这里的顺序选第一个（优先 Ninja）。
+        for name in builder_discovery_names():
             candidate = path / name
             if _is_executable(candidate):
                 return candidate
-        raise JcevnsError(f"构建器目录里找不到 ninja：{path}")
+        raise JcevnsError(
+            "构建器目录里找不到受支持的构建器"
+            "（ninja / ninja-build / mingw32-make / make / gmake）："
+            f"{path}"
+        )
 
     if not path.is_file():
         raise JcevnsError(f"构建器路径不是普通文件或目录：{path}")
@@ -179,12 +184,63 @@ def resolve_constructor(path_value: str) -> Path:
     return path
 
 
+_BUILDER_KINDS: dict[str, str] = {
+    "ninja": "ninja",
+    "ninja-build": "ninja",
+    "mingw32-make": "mingw-make",
+    "make": "make",
+    "gmake": "make",
+}
+
+
+def _builder_stem(path: Path) -> str:
+    name = path.name.lower()
+    return name[:-4] if name.endswith(".exe") else name
+
+
+def classify_builder(constructor: Path) -> str | None:
+    """按文件名识别构建器类型；无法识别返回 None。
+
+    # TODO: 可扩展：接入 NMake / JOM 等 MSVC 侧构建器时，在这里登记名称，
+    # 并在 cmake_generator_for_builder() 中映射到对应的 CMake 生成器。
+    """
+    return _BUILDER_KINDS.get(_builder_stem(constructor))
+
+
+def builder_discovery_names() -> tuple[str, ...]:
+    """在目录中查找构建器时依次尝试的文件名。"""
+    suffix = _exe_suffix()
+    if os.name == "nt":
+        names = ("ninja", "ninja-build", "mingw32-make", "make", "gmake")
+    else:
+        # TODO: 可扩展：这里默认 make 是 Unix Makefiles 的构建器；
+        # 如要支持 NMake / JOM / MSYS Makefiles，需要增加它们的查找和生成器规则。
+        names = ("ninja", "ninja-build", "make", "gmake", "mingw32-make")
+    return tuple(f"{name}{suffix}" for name in names)
+
+
+def cmake_generator_for_builder(constructor: Path) -> str | None:
+    """把构建器映射为 CMake 的生成器名称；无法识别时返回 None。
+
+    - ninja / ninja-build -> Ninja
+    - mingw32-make -> MinGW Makefiles
+    - make / gmake -> Windows 下按 MinGW Makefiles，类 Unix 下按 Unix Makefiles
+
+    TODO: 可扩展：NMake Makefiles、NMake Makefiles JOM、MSYS Makefiles 等。
+    """
+    kind = classify_builder(constructor)
+    if kind == "ninja":
+        return "Ninja"
+    if kind == "mingw-make":
+        return "MinGW Makefiles"
+    if kind == "make":
+        return "MinGW Makefiles" if os.name == "nt" else "Unix Makefiles"
+    return None
+
+
 def is_ninja_constructor(constructor: Path) -> bool:
-    """判断构建器是不是 Ninja；CMake 预设第一版只支持 Ninja。"""
-    stem = constructor.name.lower()
-    if stem.endswith(".exe"):
-        stem = stem[:-4]
-    return stem in ("ninja", "ninja-build")
+    """判断构建器是不是 Ninja（保留给旧测试/调用方使用）。"""
+    return classify_builder(constructor) == "ninja"
 
 
 def normalize_libraries(libraries: Iterable[str]) -> list[str]:

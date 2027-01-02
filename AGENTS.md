@@ -7,7 +7,7 @@
 - 名称：JCEvns（命令行入口 `jcevns`）。
 - 定位：按 kit 管理 C/C++ 开发环境（编译器 + 构建器 + 库目录），支持命令行当前终端切换、用户级持久环境、CMake 预设。
 - 仓库：<https://github.com/JokerChau/JCEvns>
-- 当前版本：`0.1.1`；已发布 Release：`v0.1.1`（最新、版权已改为 JokerChau）和旧的 `v0.1.0`。
+- 当前版本：`0.1.2`；已发布 Release：`v0.1.2`（最新）、`v0.1.1` 和旧的 `v0.1.0`。
 - 许可证：MIT，版权行为 `Copyright (c) 2027 JokerChau`。不要恢复 `JesseMaple`（旧仓库与旧链接已弃用）。
 - 主体语言：Python >= 3.10，无第三方运行依赖；PyInstaller 只在构建独立 exe 时使用。
 - 入口：`src/jcevns/cli.py` 的 `main()`；`python -m jcevns` 与安装后的 `jcevns` 命令等价。
@@ -33,12 +33,12 @@
   - `JCEVNS_CONFIG_DIR` 可覆盖配置目录（测试用）。
 - `add`：`--language`、`--kitname`、`--compiler`、`--constructor` 必填，`--library` 可选（多个或重复出现）。名字已存在输出 `该配置已存在`，不覆盖。
 - 语言 `C` / `C++` / `cpp` / `cxx` 等价，当前只实现 C/C++；其它已登记语言输出 `仍在开发中` 且不写配置。未知语言报“未知语言”。
-- `--compiler` 接受编译器可执行文件、含 `bin/` 的根目录或 `bin` 目录；配置里统一保存可执行文件路径。`--constructor` 接受 ninja 可执行文件或包含 ninja 的目录；配置里保存其可执行文件路径。
+- `--compiler` 接受编译器可执行文件、含 `bin/` 的根目录或 `bin` 目录；配置里统一保存可执行文件路径。`--constructor` 接受构建器可执行文件（`ninja` / `ninja-build`、`mingw32-make`、`make`、`gmake`）或包含受支持构建器的目录；配置里保存其可执行文件路径。
 - `set`：`--kitname` 指定已有 kit（不是新名字）；`--new-name` 用于改名，新名字不能与已有名字相同；`--language`、`--compiler`、`--constructor` 可选修改；`--library` 只要出现就是全量替换，只写 `-L` 不带值表示清空库；至少要改一项。
 - `del`：删除整个 kit 记录；`clear`：清空该 kit 所有字段（language/compiler/constructor 为空、libraries 为空数组）但保留名字。二者带 `--all` 时忽略后面的 kit 名字、作用于全部；指定名字不存在时报错且不修改配置。
 - `use`：只改当前终端环境，不改配置文件；需要先加载 `init` 生成的 shell 函数。`use --ide` 在当前目录生成/合并 `CMakeUserPresets.json`。文件扩展名必须是 `.json`，原计划的 `.txt` 不识别。
 - `global`：写用户级持久环境（Windows 写 `HKCU\Environment`，Linux/macOS 写 `global.sh` 与 bash/zsh 启动文件受管区块）；不修改配置。当前终端不刷新。
-- 预设命名：`jcevns-<kit>-debug`、`jcevns-<kit>-release`；当前只支持 Ninja、C/C++；合并时只替换同名预设，保留其它预设和其它字段。
+- 预设命名：`jcevns-<kit>-debug`、`jcevns-<kit>-release`；按构建器自动选 CMake 生成器：`ninja`/`ninja-build` → `Ninja`，`mingw32-make` → `MinGW Makefiles`，`make`/`gmake` → Windows 下 `MinGW Makefiles`、类 Unix 下 `Unix Makefiles`；合并时只替换同名预设，保留其它预设和其它字段。
 - Windows PATH 只加入一次 `%JCEVNS_PATH%`；`PATH` / `CMAKE_PREFIX_PATH` 切换时先按旧 `JCEVNS_PATH` / `JCEVNS_CMAKE_PREFIX_PATH` 删除旧条目，再加入新条目。
 - 上述都是用户确认过的语义。要改任何规则或提示语，先问用户。
 
@@ -100,7 +100,7 @@ py -m unittest discover -s tests -v
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-- 当前共 66 项；涉及 PowerShell 5.1 当前会话切换和伪造 winreg 写入的测试只在 Windows 运行，bash/global 脚本测试在 Linux/macOS/Git Bash 可运行。
+- 当前共 69 项；涉及 PowerShell 5.1 当前会话切换和伪造 winreg 写入的测试只在 Windows 运行，bash/global 脚本测试在 Linux/macOS/Git Bash 可运行。
 - 测试必须通过 `JCEVNS_CONFIG_DIR` 隔离配置；不要读取或修改真实用户配置、用户环境变量或真实注册表。Windows 注册表写入用假 `winreg` 测试。
 - 修改行为至少补相应单元测试；涉及真实 Shell、真实编译器、真实 CMake 的改动要说明手工验证结果。
 
@@ -113,7 +113,7 @@ py scripts\build_exe.py
 
 - `result/` 是本地构建目录，已被 `.gitignore` 忽略；不要提交里面的 wheel/exe/zip。
 - wheel 构建也支持 `pip wheel`；exe 构建需要 `pip install ".[exe]"`（PyInstaller）。PyInstaller 必须在目标平台上运行，不能交叉编译。
-- 2027-01-02 时本机 `result/` 有 `jcevns-0.1.1-py3-none-any.whl`、`jcevns.exe`、`jcevns-0.1.1-windows-x64.zip`（Windows 本机构建）。
+- 2027-01-02 时本机 `result/` 有 `jcevns-0.1.2-py3-none-any.whl`、`jcevns.exe`、`jcevns-0.1.2-windows-x64.zip`（Windows 本机构建）。
 
 自动发布：
 
@@ -124,17 +124,17 @@ py scripts\build_exe.py
 - 工作流权限：`contents: write`、`actions: read`。Release 由 `gh release create` / `gh release upload --clobber` 创建或更新。
 - 版本号要同时修改 `pyproject.toml` 和 `src/jcevns/__init__.py`，并按需同步 README 中带版本号的例子。不要在成功发布后移动已有 tag；新版本用新 tag。
 - 正常发布流程：提交并推送 `main` → 创建 `vX.Y.Z` tag 并推送 → 等 Actions 全部成功 → 检查 Release 资产。
-- v0.1.0 发布历史中有多次失败运行（中文编码、Release job 缺 checkout），最终已在 v0.1.0 修复并成功；v0.1.1 是包含 LICENSE 版权更新后的最新版。
+- v0.1.0 发布历史中有多次失败运行（中文编码、Release job 缺 checkout），最终已在 v0.1.0 修复并成功；v0.1.1 更新了 LICENSE 版权；v0.1.2 增加了 mingw32-make / make / gmake 构建器支持。
 
 ## 8. 已知限制 / TODO
 
 - 只实现 C/C++；Java、Python、Rust、Go、C# 等只返回 `仍在开发中`。
 - MSVC（`cl.exe`、vcvars、INCLUDE/LIB）未实现。
-- CMAKE 预设只支持 Ninja；其它构建器可以保存/用于 PATH，但不支持 `--ide`。
+- CMAKE 预设当前支持 Ninja、MinGW Makefiles、Unix Makefiles（对应 ninja、mingw32-make、make/gmake）；NMake、JOM、MSYS Makefiles、Visual Studio 生成器等仍未实现。通用 `make`/`gmake` 在 Windows 上按 `MinGW Makefiles` 处理（MSYS Makefiles 尚未单独支持）。
 - Linux/macOS 的 `global` 只处理 bash/zsh 启动文件；fish、Linux/macOS 下 PowerShell 的 `global` 未实现。
 - 未自动设置 `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH`。
 - exe 没有 Windows 代码签名 / Apple 开发者签名与公证；macOS 首次运行可能需要在 Gatekeeper 中放行。Linux 可执行文件由 ubuntu-latest 构建，对老系统 glibc 有兼容性要求。
-- 独立 exe 不包含编译器、Ninja、Qt 或 kit 配置；新机器仍需自己安装工具链并 `jcevns add`。
+- 独立 exe 不包含编译器、构建器（Ninja、mingw32-make 等）、Qt 或 kit 配置；新机器仍需自己安装工具链并 `jcevns add`。
 
 ## 9. 本机（用户当前 Windows 机器）交接状态
 
