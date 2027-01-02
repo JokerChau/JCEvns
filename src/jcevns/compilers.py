@@ -134,6 +134,8 @@ def _find_msvc_in_layout(directory: Path) -> Path | None:
     MSVC 版本目录（bin/Hostx64/x64/cl.exe）、版本下的 bin 目录
     （Hostx64/x64/cl.exe）。只支持 x64 工具链。
     """
+    # TODO: 可扩展：支持 x86 / ARM64 工具链（Hostx86/x64、Hostx64/arm64 等），
+    # 并配套选择对应的 vcvars 脚本；目前只用 Hostx64\x64 与 vcvars64.bat。
     direct = directory / "cl.exe"
     if _is_executable(direct):
         return direct

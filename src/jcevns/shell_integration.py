@@ -89,6 +89,8 @@ def _render_powershell_init(executable: str, frozen: bool = False) -> str:
     )
 
 
+# TODO: 可扩展：Windows 上 Git Bash / MSYS 的 use 集成（POSIX 语法和
+# Windows 路径转换）尚未作为支持目标，当前 POSIX 脚本以 Linux/macOS 为准。
 def _render_posix_init(executable: str, frozen: bool = False) -> str:
     command = shlex.quote(executable)
     module_args = "" if frozen else " -m jcevns"

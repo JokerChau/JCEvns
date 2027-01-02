@@ -230,6 +230,8 @@ def posix_rc_path(
     """根据 shell 和平台选择要写入的启动文件。
 
     # TODO: 可扩展：fish 等非 POSIX shell 需要单独的启动文件与语法。
+    # TODO: 可扩展：Linux/macOS 上用 PowerShell 持久化 global（需要单独的
+    # profile 路径与 PowerShell 语法），目前只写 bash/zsh 启动文件。
     """
     normalized = shell_name.strip().lower()
     if normalized == "zsh":

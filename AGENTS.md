@@ -142,8 +142,10 @@ py scripts\build_exe.py
 - 同时生成 Debug/Release 的 configure preset 和 build preset；Visual Studio 的 `Debug`/`Release` 通过 build preset 的 `configuration` 区分。
 - Linux/macOS 的 `global` 只处理 bash/zsh 启动文件；fish、Linux/macOS 下 PowerShell 的 `global` 未实现。
 - 未自动设置 `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH`。
+- Windows 上 Git Bash 等 MSYS 环境的 `use` 集成未作为支持目标（POSIX 脚本以 Linux/macOS 为准），仅 `use --ide` 生成 CMake 预设可用。
 - exe 没有 Windows 代码签名 / Apple 开发者签名与公证；macOS 首次运行可能需要在 Gatekeeper 中放行。Linux 可执行文件由 ubuntu-latest 构建，对老系统 glibc 有兼容性要求。
 - 独立 exe 不包含编译器、构建器（Ninja、mingw32-make 等）、Qt 或 kit 配置；新机器仍需自己安装工具链并 `jcevns add`。
+- qmake：用户已明确决定不做 qmake 支持（不解析 `.pro` 文件、不把 qmake 当构建器）；qmake 项目仍可用 `use` / `run` 切换环境，但 `--ide` 只生成 CMake 预设。不要把 qmake 加回 TODO 当成待办。
 
 ## 9. 本机（用户当前 Windows 机器）交接状态
 
