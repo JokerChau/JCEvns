@@ -368,6 +368,49 @@ class WindowsGlobalPlanTests(unittest.TestCase):
         self.assertEqual(writes["JCEVNS_CMAKE_PREFIX_PATH"], ("", 1))
         self.assertEqual(writes["Path"][0].count("%JCEVNS_PATH%"), 1)
 
+    def test_msvc_extra_variables_are_written_and_stale_ones_deleted(self) -> None:
+        base_env = synthetic_windows_env(("C:\\New\\bin",), ())
+        variables = dict(base_env.variables)
+        variables["JCEVNS_EXTRA_ENV"] = "INCLUDE;LIB"
+        env = KitEnvironment(
+            variables=variables,
+            path_entries=base_env.path_entries,
+            cmake_prefix_entries=base_env.cmake_prefix_entries,
+            extra_variables={"INCLUDE": "C:\\NewInc", "LIB": "C:\\NewLib"},
+        )
+        values = {
+            "Path": ("C:\\Base", 2),
+            "INCLUDE": ("C:\\OldInc", 1),
+            "LIB": ("C:\\OldLib", 1),
+            "OLDVAR": ("old", 1),
+            "JCEVNS_EXTRA_ENV": ("INCLUDE;LIB;OLDVAR", 1),
+        }
+        writes, deletes = plan_windows_global(values, env)
+        self.assertEqual(writes["INCLUDE"], ("C:\\NewInc", 1))
+        self.assertEqual(writes["LIB"], ("C:\\NewLib", 1))
+        self.assertEqual(writes["JCEVNS_EXTRA_ENV"], ("INCLUDE;LIB", 1))
+        self.assertIn("OLDVAR", deletes)
+        self.assertNotIn("INCLUDE", deletes)
+        self.assertNotIn("LIB", deletes)
+
+        # 模拟应用后切到一个没有额外变量的 kit：INCLUDE/LIB 应被删除。
+        applied = dict(values)
+        for name, pair in writes.items():
+            applied[name] = pair
+        for name in deletes:
+            applied.pop(name, None)
+        plain_vars = dict(base_env.variables)
+        plain_vars["JCEVNS_EXTRA_ENV"] = ""
+        plain_env = KitEnvironment(
+            variables=plain_vars,
+            path_entries=base_env.path_entries,
+            cmake_prefix_entries=base_env.cmake_prefix_entries,
+        )
+        writes2, deletes2 = plan_windows_global(applied, plain_env)
+        self.assertIn("INCLUDE", deletes2)
+        self.assertIn("LIB", deletes2)
+        self.assertEqual(writes2["JCEVNS_EXTRA_ENV"], ("", 1))
+
 
 class _FakeWinreg:
     """只实现 apply_windows_global 用到的最小 winreg 接口。"""

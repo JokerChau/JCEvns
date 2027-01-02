@@ -18,6 +18,7 @@ from jcevns.compilers import (
     resolve_compiler,
     resolve_constructor,
     sibling_compilers,
+    validate_generator,
 )
 from jcevns.config import ConfigStore
 from jcevns.errors import JcevnsError
@@ -45,6 +46,7 @@ class ConfigStoreTests(TempDirTest):
                 language="cpp",
                 compiler="E:/x/bin/g++.exe",
                 constructor="E:/x/ninja.exe",
+                generator="Visual Studio 18 2026",
                 libraries=["E:/qt"],
             ),
             "empty": Kit(name="empty"),
@@ -63,6 +65,28 @@ class ConfigStoreTests(TempDirTest):
     def test_missing_file_is_empty(self) -> None:
         store = ConfigStore(self.tmp / "missing.json")
         self.assertEqual(store.load(), {})
+
+    def test_old_config_without_generator_loads_as_auto(self) -> None:
+        path = self.tmp / "old-config.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "kits": {
+                        "old": {
+                            "language": "cpp",
+                            "compiler": "E:/x/bin/g++.exe",
+                            "constructor": "E:/x/ninja.exe",
+                            "libraries": ["E:/qt"],
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        loaded = ConfigStore(path).load()["old"]
+        self.assertEqual(loaded.generator, "")
+        self.assertEqual(loaded.compiler, "E:/x/bin/g++.exe")
 
     def test_bad_json_and_version(self) -> None:
         path = self.tmp / "config.json"
@@ -132,14 +156,30 @@ class CompilerTests(TempDirTest):
         self.assertEqual(info.kind, "clang")
         self.assertEqual(sibling_compilers(info), (clang, clangxx))
 
-    def test_msvc_is_todo(self) -> None:
-        suffix = ".exe" if os.name == "nt" else ""
-        root = self.tmp / "msvc"
-        make_executable(root / "bin" / f"cl{suffix}")
-        with self.assertRaisesRegex(JcevnsError, "MSVC 仍在开发中"):
-            resolve_compiler(str(root))
-        with self.assertRaisesRegex(JcevnsError, "MSVC 仍在开发中"):
-            resolve_compiler(str(root / "bin" / f"cl{suffix}"))
+    @unittest.skipUnless(os.name == "nt", "MSVC 只在 Windows 上可用")
+    def test_msvc_resolution_fake_vs_layout(self) -> None:
+        vs_root = self.tmp / "FakeVS"
+        version_dir = vs_root / "VC" / "Tools" / "MSVC" / "14.99.0"
+        x64_dir = version_dir / "bin" / "Hostx64" / "x64"
+        cl = make_executable(x64_dir / "cl.exe")
+        nmake = make_executable(x64_dir / "nmake.exe")
+        vcvars = make_executable(
+            vs_root / "VC" / "Auxiliary" / "Build" / "vcvars64.bat",
+            "@echo off\r\n",
+        )
+        for value in (cl, x64_dir, version_dir, vs_root):
+            info = resolve_compiler(str(value))
+            self.assertEqual(info.kind, "msvc")
+            self.assertEqual(info.executable, cl)
+            self.assertEqual(info.vcvars, vcvars)
+            self.assertEqual(info.root, vs_root)
+        # 工具链目录同时含 cl.exe 和 nmake.exe 时，--constructor 也可直接给目录。
+        self.assertEqual(resolve_constructor(str(x64_dir)), nmake)
+
+        # 没有 vcvars64.bat 的孤立 cl.exe 应给出明确错误。
+        orphan = make_executable(self.tmp / "orphan" / "cl.exe")
+        with self.assertRaisesRegex(JcevnsError, "找不到 vcvars64.bat"):
+            resolve_compiler(str(orphan))
 
     def test_unknown_and_missing_paths(self) -> None:
         with self.assertRaisesRegex(JcevnsError, "编译器路径不存在"):
@@ -183,6 +223,8 @@ class CompilerTests(TempDirTest):
             ("ninja", "ninja", "Ninja"),
             ("ninja-build", "ninja", "Ninja"),
             ("mingw32-make", "mingw-make", "MinGW Makefiles"),
+            ("nmake", "nmake", "NMake Makefiles"),
+            ("jom", "jom", "NMake Makefiles JOM"),
             ("make", "make", "MinGW Makefiles" if os.name == "nt" else "Unix Makefiles"),
             ("gmake", "make", "MinGW Makefiles" if os.name == "nt" else "Unix Makefiles"),
         ]
@@ -193,6 +235,35 @@ class CompilerTests(TempDirTest):
         unknown = make_executable(self.tmp / f"custom-builder{suffix}")
         self.assertIsNone(classify_builder(unknown))
         self.assertIsNone(cmake_generator_for_builder(unknown))
+
+        msbuild = make_executable(
+            self.tmp / "Microsoft Visual Studio" / "18" / "Community" / "MSBuild" / "Current" / "Bin" / f"MSBuild{suffix}"
+        )
+        self.assertEqual(classify_builder(msbuild), "msbuild")
+        self.assertEqual(cmake_generator_for_builder(msbuild), "Visual Studio 18 2026")
+        msbuild22 = make_executable(
+            self.tmp / "Microsoft Visual Studio" / "2022" / "Community" / "MSBuild" / "Current" / "Bin" / f"MSBuild{suffix}"
+        )
+        self.assertEqual(cmake_generator_for_builder(msbuild22), "Visual Studio 17 2022")
+        if os.name == "nt":
+            msys_make = make_executable(self.tmp / "msys64" / "usr" / "bin" / "make.exe")
+            self.assertEqual(cmake_generator_for_builder(msys_make), "MSYS Makefiles")
+
+    def test_generator_override_validation(self) -> None:
+        self.assertEqual(validate_generator(""), "")
+        for value in (
+            "Ninja",
+            "MinGW Makefiles",
+            "NMake Makefiles",
+            "NMake Makefiles JOM",
+            "MSYS Makefiles",
+            "Unix Makefiles",
+            "Visual Studio 17 2022",
+            "Visual Studio 18 2026",
+        ):
+            self.assertEqual(validate_generator(value), value)
+        with self.assertRaisesRegex(JcevnsError, "不支持的 CMake 生成器"):
+            validate_generator("VS 2026")
 
     def test_libraries_normalize(self) -> None:
         lib_a = make_library(self.tmp, "lib-a")

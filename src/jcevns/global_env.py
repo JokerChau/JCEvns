@@ -61,6 +61,31 @@ def plan_windows_global(
         existing_name = _find_value_name(values, key)
         writes[existing_name or key] = (value, _REG_SZ)
 
+    # 1b) MSVC 额外变量（INCLUDE/LIB/LIBPATH 等）。
+    #     上一个 kit 注入、而这个 kit 不再提供的变量要在写入后删除，
+    #     否则从 MSVC 切回 MinGW 时旧值会留在用户环境里。
+    old_extra_name = _find_value_name(values, "JCEVNS_EXTRA_ENV")
+    old_extra = (
+        [name for name in values[old_extra_name][0].split(";") if name]
+        if old_extra_name
+        else []
+    )
+    new_extra_keys = {key.casefold() for key in kit_env.extra_variables}
+    fixed_keys = {key.casefold() for key in kit_env.variables}
+    for key, value in kit_env.extra_variables.items():
+        existing_name = _find_value_name(values, key)
+        if existing_name and values[existing_name][1] in (_REG_SZ, _REG_EXPAND_SZ):
+            typ = values[existing_name][1]
+        else:
+            typ = _REG_SZ
+        writes[existing_name or key] = (value, typ)
+    for name in old_extra:
+        if name.casefold() in new_extra_keys or name.casefold() in fixed_keys:
+            continue
+        existing_name = _find_value_name(values, name)
+        if existing_name:
+            deletes.add(existing_name)
+
     # 2) PATH：确保且仅确保出现一次 %JCEVNS_PATH%。
     #    类型必须是 REG_EXPAND_SZ，Windows 才会在创建新进程时展开变量。
     path_name = _find_value_name(values, "Path")
@@ -286,4 +311,3 @@ def apply_global(kit_env: KitEnvironment) -> GlobalResult:
     if os.name == "nt":
         return apply_windows_global(kit_env)
     return apply_posix_global(kit_env)
-

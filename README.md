@@ -2,7 +2,7 @@
 
 JCEvns 是一个 C/C++ 开发环境切换工具：把**编译器 + 构建器（Ninja、mingw32-make 等）+ 库目录（如 Qt）**记成一套配置（下称 kit），用一条命令在终端里切换；同一套 kit 也能生成 `CMakeUserPresets.json` 给 IDE 和 CMake 使用。
 
-当前实现为第一版：C/C++ 支持 MinGW / GCC 与 Clang 系工具链；MSVC、其它语言和 fish shell 等留了明确的 TODO 扩展点。
+当前实现支持 C/C++ 的 MinGW / GCC、Clang 与 MSVC 工具链；其它语言、clang-cl 和 fish shell 等仍留 TODO。
 
 ## 获取与安装
 
@@ -21,11 +21,11 @@ JCEvns 是纯 Python 项目，没有第三方运行依赖，不需要编译 C/C+
 在 Releases 页面下载 `jcevns-<版本>-py3-none-any.whl`，然后在下载目录执行：
 
 ```powershell
-py -m pip install --no-index "jcevns-0.1.2-py3-none-any.whl"
+py -m pip install --no-index "jcevns-0.2.0-py3-none-any.whl"
 ```
 
 ```sh
-python3 -m pip install --no-index jcevns-0.1.2-py3-none-any.whl
+python3 -m pip install --no-index jcevns-0.2.0-py3-none-any.whl
 ```
 
 `--no-index` 表示不访问网络索引；wheel 没有依赖，所以可以在离线环境安装。安装后如果 Python 的 `Scripts`（Windows）或 `bin` 目录在 PATH 里，可以直接写 `jcevns ...`；否则用 `py -m jcevns ...` 或 `python3 -m jcevns ...`。
@@ -88,7 +88,7 @@ jcevns use myCEnv
 jcevns run myCEnv -- g++ --version
 ```
 
-`--compiler` 可以给编译器根目录（含 `bin\`）、`bin` 目录或 `g++.exe`/`gcc.exe`/`clang++.exe`/`clang.exe` 本身；`--constructor` 可以给 `ninja.exe`、`mingw32-make.exe`、`make.exe`/`gmake.exe`，或包含这些构建器的目录。配置里最终统一保存可执行文件的完整路径。
+`--compiler` 可以给编译器根目录（含 `bin\`）、`bin` 目录或 `g++.exe`/`gcc.exe`/`clang++.exe`/`clang.exe`/`cl.exe` 本身；MSVC 还可以给包含 `cl.exe` 的工具链目录或 Visual Studio 安装根目录。`--constructor` 可以给 `ninja.exe`、`mingw32-make.exe`、`make.exe`/`gmake.exe`、`nmake.exe`、`jom.exe`、`MSBuild.exe`，或包含这些构建器的目录。配置里最终统一保存可执行文件的完整路径。
 
 ## 命令
 
@@ -108,11 +108,12 @@ jcevns run myCEnv -- g++ --version
 ### add
 
 ```text
-jcevns add --language LANG --kitname NAME --compiler PATH --constructor PATH [--library PATH ...]
+jcevns add --language LANG --kitname NAME --compiler PATH --constructor PATH [--library PATH ...] [--generator NAME]
 ```
 
 - `--language, -l`、`--kitname, -k`、`--compiler, -c`、`--constructor, -b` 必填。
 - `--library, -L` 可选，可以跟多个目录，也可以重复写多次；省略表示没有库。
+- `--generator, -g` 可选：显式指定 CMake 生成器（如 `Visual Studio 18 2026`、`MSYS Makefiles`）；省略时按构建器名称自动判断。
 - 语言 `C`、`C++`、`cpp`、`cxx` 视为同一个语言；目前只实现 C/C++。输入 Java、Python 等暂时没实现的语言会输出 `仍在开发中`，不会写入配置。
 - `--kitname` 后面是**普通名称**，例如 `myCEnv`；只能含字母、数字、下划线、点、连字符和加号，不能有空格或路径分隔符。
 - 名字已存在时输出 `该配置已存在`，不会覆盖原有配置。
@@ -120,13 +121,14 @@ jcevns add --language LANG --kitname NAME --compiler PATH --constructor PATH [--
 ### set
 
 ```text
-jcevns set --kitname 已有名称 [--new-name 新名称] [--language LANG] [--compiler PATH] [--constructor PATH] [--library PATH ...]
+jcevns set --kitname 已有名称 [--new-name 新名称] [--language LANG] [--compiler PATH] [--constructor PATH] [--library PATH ...] [--generator NAME]
 ```
 
 - `--kitname, -k` 指定**要修改的已有 kit**。
 - `--new-name, -n` 给它改名；新名字不能与配置里已有名字相同。
 - `--language, -l` 可以补回语言（`clear` 之后重新配置时需要）。
 - `--library, -L` 一旦出现就是**全量替换**：原来的库全部删掉，以这次给的为准；只写 `-L` 不带值表示清空库。
+- `--generator, -g` 修改该 kit 的显式 CMake 生成器；传空字符串 `""` 可恢复按构建器自动判断。
 - 至少指定一个要修改的内容，否则报错。
 
 ### del / clear
@@ -138,7 +140,7 @@ jcevns clear KIT [KIT ...]
 jcevns clear --all
 ```
 
-- `del` 是从记录里抹掉整套 kit；`clear` 是把 kit 的语言、编译器、构建器、库全部清空，**名字保留**。
+- `del` 是从记录里抹掉整套 kit；`clear` 是把 kit 的语言、编译器、构建器、生成器覆盖、库全部清空，**名字保留**。
 - 只要出现 `--all`（`-a`），后面无论写没写 kit 名字，都会作用于全部 kit；名字会被忽略。
 - 指定的名字不存在时命令返回错误，并且不修改配置。
 - `clear` 后的 kit 不能直接 `use`，需要先用 `set` 重新填好语言、编译器、构建器。
@@ -154,14 +156,36 @@ jcevns use KIT --ide
 
 `use KIT --ide` 会在**当前工作目录**生成或合并 `CMakeUserPresets.json`：
 
-- 为这套 kit 生成 `<kit>-debug`、`<kit>-release` 两个 configure preset（前缀是 `jcevns-`，即 `jcevns-<kit>-debug` / `jcevns-<kit>-release`）；
-- 写入编译器绝对路径、构建器的 `CMAKE_MAKE_PROGRAM`、库目录的 `CMAKE_PREFIX_PATH`、`CMAKE_EXPORT_COMPILE_COMMANDS=ON`；
+- 为这套 kit 生成 `jcevns-<kit>-debug`、`jcevns-<kit>-release` 两个 configure preset，以及对应的 `jcevns-<kit>-debug-build` / `jcevns-<kit>-release-build` build preset；
+- 写入编译器绝对路径（MSVC 不写，由 CMake 在环境中探测）、构建器的 `CMAKE_MAKE_PROGRAM`（Visual Studio 生成器不写）、库目录的 `CMAKE_PREFIX_PATH`、`CMAKE_EXPORT_COMPILE_COMMANDS=ON`；
 - 只覆盖同名预设，保留文件里其他人或其它 kit 的预设；
-- 按构建器自动选择 CMake 生成器：`ninja` → `Ninja`，`mingw32-make` → `MinGW Makefiles`，`make`/`gmake` → Windows 下 `MinGW Makefiles`、类 Unix 下 `Unix Makefiles`。目前只支持 C/C++ 语言。
+- 按构建器自动选择 CMake 生成器：`ninja`/`ninja-build` → `Ninja`，`mingw32-make` → `MinGW Makefiles`，`make`/`gmake` → Windows 下通常 `MinGW Makefiles`、MSYS 路径（如 `msys64\usr\bin\make.exe`）下 `MSYS Makefiles`、类 Unix 下 `Unix Makefiles`，`nmake` → `NMake Makefiles`，`jom` → `NMake Makefiles JOM`，`msbuild` → 按所在 Visual Studio 版本推断（例如 `Visual Studio 18 2026`）；
+- 可用 kit 的 `--generator`（add/set 的选项）显式覆盖自动判断，例如 `--generator "MSYS Makefiles"`；
+- MSVC 的 makefile 类生成器（NMake/JOM/Ninja 等）会在 configure 和 build preset 中带有 vcvars64 的 `INCLUDE`、`LIB`、`LIBPATH`、`PATH` 等环境；Visual Studio 生成器是多配置的，build preset 带 `Debug`/`Release` 的 `configuration`。
 
 > 原计划里写的文件名是 `CMakeUserPresets.txt`，但 CMake 只识别 `CMakeUserPresets.json`；这里按 CMake 的实际要求使用 `.json`。
 
-之后在命令行可以直接 `cmake --preset jcevns-<kit>-debug`，IDE（CLion、VS、CMake Tools 等）读取预设即可，不需要把编译器 / Qt 路径写进 `.idea`、`.vs`、`.vscode`。
+之后在命令行可以直接：
+
+```powershell
+cmake --preset jcevns-<kit>-debug
+cmake --build --preset jcevns-<kit>-debug-build
+```
+
+IDE（CLion、VS、CMake Tools 等）读取预设即可，不需要把编译器 / Qt 路径写进 `.idea`、`.vs`、`.vscode`。
+
+MSVC 示例：
+
+```powershell
+jcevns add --language C++ --kitname msvc2026 `
+  --compiler "C:\Program Files\Microsoft Visual Studio\...\VC\Tools\MSVC\...\bin\Hostx64\x64\cl.exe" `
+  --constructor "C:\Program Files\Microsoft Visual Studio\...\VC\Tools\MSVC\...\bin\Hostx64\x64\nmake.exe"
+jcevns use msvc2026 --ide
+cmake --preset jcevns-msvc2026-debug
+cmake --build --preset jcevns-msvc2026-debug-build
+```
+
+MSVC 的 `--compiler` 也可以给包含 `cl.exe` 的目录，或 Visual Studio 安装根目录（如 `C:\Program Files\Microsoft Visual Studio\2022\Community`）；Jcevns 会自动定位并加载 `vcvars64.bat`。Visual Studio 生成器需要 CMake 本身支持你安装的 VS 版本（例如 VS 2026 需要较新的 CMake，本机 VS 自带的 CMake 4.3.1 可用；Qt 自带的 CMake 3.30.5 不认识 `Visual Studio 18 2026`）。
 
 没有加载 shell 集成时，`jcevns use KIT --ide` 仍会生成预设，但会明确提示当前终端的环境变量没有切换。
 
@@ -178,6 +202,7 @@ jcevns global KIT
 - 写入 `HKCU\Environment`（当前用户的用户环境变量），并广播设置变更。
 - 用户 `Path` 中只加入一次 `%JCEVNS_PATH%`。以后切换 kit 只改 `JCEVNS_PATH` 等变量的值，不需要再改用户 `Path`。
 - 会更新 `JCEVNS_KIT`、`JCEVNS_PATH`、`JCEVNS_HOME`、`JCEVNS_COMPILER`、`JCEVNS_CONSTRUCTOR`、`JCEVNS_LIBRARIES`、`JCEVNS_CMAKE_PREFIX_PATH` 等变量。
+- MSVC kit 还会写入 `INCLUDE`、`LIB`、`LIBPATH` 等 vcvars64 环境，并用 `JCEVNS_EXTRA_ENV` 记录受管变量名；切换 kit 时删除新 kit 不再需要的旧变量。
 - `CMAKE_PREFIX_PATH` 会保留用户原来的其它条目，去掉上一个 kit 注入的库目录后加入新 kit 的库目录。
 
 **Linux / macOS**
@@ -322,6 +347,7 @@ jcevns-0.2.0-macos-x64.tar.gz      # 可选 Intel Mac，构建成功时才有
 | `JCEVNS_LIBRARIES` | 库目录列表（用当前系统路径分隔符分隔） |
 | `JCEVNS_PATH` | 本 kit 要加入 PATH 的目录列表：编译器 `bin`、构建器目录、各库下存在的 `bin` |
 | `JCEVNS_CMAKE_PREFIX_PATH` | 本 kit 注入的库目录列表（用于切换时清理旧的） |
+| `JCEVNS_EXTRA_ENV` | 本 kit 额外注入的变量名列表（MSVC 的 INCLUDE/LIB/LIBPATH 等，用于切换时清理） |
 
 切换时：
 
@@ -355,7 +381,7 @@ Windows 的 `global` 不直接改这些实际目录，而是让用户 PATH 里�
 }
 ```
 
-`clear` 后的 kit 会把 `language`、`compiler`、`constructor` 变为空字符串，`libraries` 变为空数组，但键名保留。
+`clear` 后的 kit 会把 `language`、`compiler`、`constructor`、`generator` 变为空字符串，`libraries` 变为空数组，但键名保留。
 
 ## 模块结构与扩展点
 
@@ -369,7 +395,8 @@ Windows 的 `global` 不直接改这些实际目录，而是让用户 PATH 里�
 | `src/jcevns/models.py` | Kit 数据模型 |
 | `src/jcevns/paths.py` | kit 名称校验、路径规范化、配置目录 |
 | `src/jcevns/languages.py` | 语言注册表；其它语言统一提示仍在开发中 |
-| `src/jcevns/compilers.py` | 编译器 / 构建器路径识别；MSVC 与交叉编译器 TODO |
+| `src/jcevns/compilers.py` | 编译器 / 构建器路径识别、生成器映射；clang-cl 与交叉编译器 TODO |
+| `src/jcevns/msvc.py` | 调用 `vcvars64.bat` 并解析 MSVC 额外环境变量 |
 | `src/jcevns/environment.py` | PATH / CMAKE_PREFIX_PATH 合并与环境脚本生成 |
 | `src/jcevns/shell_integration.py` | PowerShell / POSIX 集成脚本与启动 shell |
 | `src/jcevns/global_env.py` | Windows 注册表、Linux/macOS 启动文件与 `global.sh` |
@@ -381,9 +408,9 @@ Windows 的 `global` 不直接改这些实际目录，而是让用户 PATH 里�
 可扩展处在代码里用 `# TODO:` 标出，并写明了“可扩展什么”：
 
 - 在 `languages.py` 注册新语言，并实现对应环境 / 预设规则；
-- 在 `compilers.py` 增加 MSVC（vcvars、INCLUDE/LIB）或其它编译器家族；
+- 在 `compilers.py` 增加 clang-cl、其它编译器家族（如 Intel oneAPI）；
 - 在 `environment.py` 增加 Linux/macOS 动态库运行时路径；
-- 在 `compilers.py` / `presets.py` 增加 NMake、JOM、MSYS Makefiles、Visual Studio 等 CMake 生成器；
+- 在 `compilers.py` / `presets.py` 增加 Xcode、Ninja Multi-Config、Watcom 等其它 CMake 生成器；
 - 在 `shell_integration.py` / `global_env.py` 增加 fish 等 shell。
 
 ## 测试
@@ -402,24 +429,35 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 
 - 配置 JSON 读写与原子保存、kit 名称校验、路径规范化；
 - `add` / `set` / `del` / `clear` / `help` 的全部规则；
-- 编译器、构建器、库目录识别（GCC/MinGW、Clang；Ninja、mingw32-make、make/gmake；MSVC 应提示仍在开发中）；
-- PATH 与 `CMAKE_PREFIX_PATH` 切换时清理旧 kit、保留用户条目；
-- `CMakeUserPresets.json` 的生成、合并、版本校验与不覆盖其它预设；
-- Windows `global` 的注册表写入计划，以及写入 / 删除流程（用假 winreg 模拟，不触碰真实用户环境）；
+- 编译器、构建器、库目录识别（GCC/MinGW、Clang、MSVC 的 VS 目录形态与 `vcvars64` 定位；Ninja、mingw32-make、make/gmake、nmake、jom、MSBuild；MSYS 路径映射）；
+- MSVC 环境捕获（Windows 下用伪造的 `vcvars64.bat` 验证干净基准环境与变量解析）；
+- PATH、`CMAKE_PREFIX_PATH` 和 MSVC 额外变量的切换清理（切回普通 kit 时取消 INCLUDE/LIB）；
+- `CMakeUserPresets.json` 的生成、合并、版本校验与不覆盖其它预设；生成器映射与 `--generator` 覆盖；NMake/JOM/Visual Studio 的 configure + build presets；
+- Windows `global` 的注册表写入计划，以及写入 / 删除流程（用假 winreg 模拟，不触碰真实用户环境）；MSVC 额外变量的写入与清理；
 - Linux/macOS 启动文件受管区块与 `global.sh` 的 PATH 切换（用 bash 实跑）；
 - 本机 Windows PowerShell 5.1 的 `jcevns use` 集成（实际启动 PowerShell 验证变量已进入当前会话）。
 - 冻结 exe 模式下 `init powershell` / `init bash` 直接调用 exe 而不是 `python -m jcevns`。
 
-当前自动化测试共 69 项（在本机 Python 3.15 + Windows PowerShell 5.1 + Git Bash 下全部通过）。
+当前自动化测试共 79 项（在本机 Python 3.15 + Windows PowerShell 5.1 + Git Bash 下全部通过）。
 
 额外手工验证：在本机用 PyInstaller 6.22.3 打了 Windows x64 exe，独立 exe 的 `init powershell`、`use`、`run ... -- g++ --version` 都成功。Linux / macOS 的 exe 由 GitHub Actions 在各自 runner 上构建。
+
+MSVC 真实工具链验证（本机 VS 2026 Community + CMake 4.3.1 + Qt 6.12.0）：
+
+- `jcevns run` 带入 vcvars64 环境后直接用 `cl.exe` 编译并运行 C++ 程序成功；
+- PowerShell 中 `use` 加载 MSVC kit 后 `INCLUDE`/`LIB`/`cl` 可用，切到 MinGW kit 时 `INCLUDE`/`LIB` 被清除，再切回 MSVC 时恢复；
+- 用 NMake、JOM、Visual Studio 生成器（MSBuild 自动推断）和显式 `--generator "Visual Studio 18 2026"` 生成预设，并用 `cmake --preset` + `cmake --build --preset` 配置、构建、运行成功；
+- MSYS Makefiles 本机没有安装 MSYS make，只做了路径映射单元测试，未做真实构建。
 
 ## 已知限制 / TODO
 
 - 语言：目前只支持 C/C++；Java、Python、Rust、Go、C# 等注册为“仍在开发中”。
-- 编译器：支持 MinGW/GCC 与 Clang/llvm-mingw；MSVC 的 `cl.exe` 会明确提示仍在开发中（需要 `vcvars64.bat`、`INCLUDE`/`LIB`、Windows SDK）。
-- CMake 预设支持 Ninja、MinGW Makefiles、Unix Makefiles（对应 ninja、mingw32-make、make/gmake）；NMake、JOM、MSYS Makefiles、Visual Studio 生成器等仍未实现（`presets.py` 中有 TODO）。
-- 目前只生成 Debug / Release 两个 configure preset，没有 build preset。
+- 编译器：支持 MinGW/GCC、Clang/llvm-mingw 与 MSVC；MSVC 目前只支持 Windows x64 的 `Hostx64\x64` 工具链和 `vcvars64.bat`，`clang-cl`、x86/ARM64 工具链未实现。
+- 加载 vcvars64 需要启动一次 `cmd.exe`，`use` / `run` 等构造 MSVC 环境的命令会多花约 1–3 秒（进程内按 kit 缓存）。
+- CMake 预设支持 Ninja、MinGW Makefiles、MSYS Makefiles、Unix Makefiles、NMake Makefiles、NMake Makefiles JOM、Visual Studio；可用 `--generator` 显式覆盖。MSYS Makefiles 的自动识别依赖 make 路径里含 `msys` 或位于 `usr\bin`，本机未做真实构建验证。
+- NMake/JOM/Visual Studio 生成器需要 MSVC 编译器；MinGW/MSYS/Unix Makefiles 不能与 MSVC 一起使用。
+- Visual Studio 生成器需要 CMake 本身支持对应的 VS 版本；旧的 CMake（例如 3.30）不认识 `Visual Studio 18 2026`。
+- 同时生成 Debug/Release 的 configure preset 和对应的 build preset；Visual Studio 是多配置工程，`configuration` 写在 build preset 里。
 - Linux/macOS 的 `global` 只处理 bash / zsh 启动文件；fish 和 Linux/macOS 下的 PowerShell 持久化尚未实现。
 - Linux/macOS 尚未自动设置 `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH`；Qt 运行时依赖目前优先通过 PATH（Windows）或 CMake 预设解决。
 - Windows 上推荐使用 PowerShell 或 cmd；Git Bash 等 MSYS 环境下的 `use` 集成没有作为第一版目标，跨平台 POSIX shell 支持以 Linux/macOS 为准。

@@ -6,11 +6,17 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-from .compilers import normalize_libraries, resolve_compiler, resolve_constructor
+from .compilers import (
+    normalize_libraries,
+    resolve_compiler,
+    resolve_constructor,
+    validate_generator,
+)
 from .config import ConfigStore
 from .environment import (
     activation_overrides,
@@ -49,6 +55,7 @@ def cmd_add(args) -> int:
     compiler = resolve_compiler(args.compiler)
     constructor = resolve_constructor(args.constructor)
     libraries = normalize_libraries(args.library or [])
+    generator = validate_generator(args.generator or "")
 
     kits[name] = Kit(
         name=name,
@@ -56,6 +63,7 @@ def cmd_add(args) -> int:
         # 配置里统一保存可执行文件路径；根目录 / bin 目录输入都会被规范化到这里。
         compiler=str(compiler.executable),
         constructor=str(constructor),
+        generator=generator,
         libraries=libraries,
     )
     store.save(kits)
@@ -86,6 +94,9 @@ def cmd_set(args) -> int:
         changed = True
     if args.constructor is not None:
         kit.constructor = str(resolve_constructor(args.constructor))
+        changed = True
+    if args.generator is not None:
+        kit.generator = validate_generator(args.generator)
         changed = True
     if args.library is not None:
         # 只要出现 --library 就是全量替换；不带值表示清空库列表。
@@ -173,6 +184,7 @@ def cmd_clear(args) -> int:
             kit.language = ""
             kit.compiler = ""
             kit.constructor = ""
+            kit.generator = ""
             kit.libraries = []
         store.save(kits)
         print(f"已清空全部配置的字段（保留 {len(kits)} 个 kit 名称）")
@@ -183,6 +195,7 @@ def cmd_clear(args) -> int:
         kit.language = ""
         kit.compiler = ""
         kit.constructor = ""
+        kit.generator = ""
         kit.libraries = []
     store.save(kits)
     for name in names:
@@ -302,6 +315,12 @@ def cmd_run(args) -> int:
         command = command[1:]
     if not command:
         raise JcevnsError("缺少要运行的命令：jcevns run <kit> -- <命令 ...>")
+
+    # Windows 的 CreateProcess 会用父进程的 PATH 去找可执行文件，而不是
+    # env 参数里的 PATH；因此这里先用 kit 的 PATH 解析命令名。
+    resolved = shutil.which(command[0], path=env.get("PATH"))
+    if resolved is not None:
+        command[0] = resolved
 
     try:
         completed = subprocess.run(command, env=env)

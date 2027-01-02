@@ -7,15 +7,18 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from _support import make_executable, make_toolchain
 
-from jcevns.compilers import resolve_compiler
+from jcevns.compilers import CompilerInfo, resolve_compiler
 from jcevns.errors import JcevnsError
 from jcevns.models import Kit
+from jcevns.msvc import MsvcEnvironment
 from jcevns.presets import (
     PRESETS_FILENAME,
     build_configure_presets,
+    build_build_presets,
     merge_configure_presets,
     preset_names,
     write_cmake_user_presets,
@@ -62,6 +65,20 @@ class PresetTests(unittest.TestCase):
             self.assertEqual(cache["CMAKE_PREFIX_PATH"], str(self.tc.qt))
             self.assertEqual(cache["CMAKE_EXPORT_COMPILE_COMMANDS"], "ON")
 
+        build_presets = build_build_presets(
+            self.kit, info, self.tc.ninja, presets
+        )
+        self.assertEqual(
+            [preset["name"] for preset in build_presets],
+            ["jcevns-kit-debug-build", "jcevns-kit-release-build"],
+        )
+        for build_preset, configure_preset in zip(build_presets, presets):
+            self.assertEqual(
+                build_preset["configurePreset"], configure_preset["name"]
+            )
+            self.assertNotIn("environment", build_preset)
+            self.assertNotIn("configuration", build_preset)
+
     def test_no_libraries_omits_cmake_prefix(self) -> None:
         self.kit.libraries = []
         info = resolve_compiler(self.kit.compiler)
@@ -91,6 +108,102 @@ class PresetTests(unittest.TestCase):
         info = resolve_compiler(self.kit.compiler)
         with self.assertRaisesRegex(JcevnsError, "无法识别这个构建器"):
             build_configure_presets(self.kit, info, unknown)
+
+    def test_generator_override_and_compatibility(self) -> None:
+        info = resolve_compiler(self.kit.compiler)
+        make = make_executable(self.tmp / "make.exe")
+        self.kit.generator = "MSYS Makefiles"
+        presets = build_configure_presets(self.kit, info, make)
+        for preset in presets:
+            self.assertEqual(preset["generator"], "MSYS Makefiles")
+            self.assertEqual(preset["cacheVariables"]["CMAKE_MAKE_PROGRAM"], str(make))
+
+        # MSVC 专用生成器不能配 GCC 编译器。
+        for generator in ("NMake Makefiles", "NMake Makefiles JOM", "Visual Studio 18 2026"):
+            self.kit.generator = generator
+            with self.assertRaisesRegex(JcevnsError, "需要 MSVC"):
+                build_configure_presets(self.kit, info, make)
+
+        # 显式生成器覆盖会压过按构建器名称的自动判断：gmake 走 MSYS 也允许。
+        self.kit.generator = "MinGW Makefiles"
+        presets = build_configure_presets(self.kit, info, make)
+        self.assertTrue(all(p["generator"] == "MinGW Makefiles" for p in presets))
+
+    def test_msvc_presets_and_visual_studio_generator(self) -> None:
+        info = CompilerInfo(
+            executable=Path("C:/VS/cl.exe"),
+            bin_dir=Path("C:/VS"),
+            root=Path("C:/VS"),
+            kind="msvc",
+            vcvars=Path("C:/VS/vcvars64.bat"),
+        )
+        kit = Kit(
+            name="msvckit",
+            language="cpp",
+            compiler=str(info.executable),
+            constructor="",
+            libraries=[r"C:\Qt\6.12.0\msvc2026_64"],
+        )
+        fake_env = MsvcEnvironment(
+            variables={"INCLUDE": r"C:\VS\include", "LIB": r"C:\VS\lib"},
+            path_entries=(r"C:\VS\bin",),
+        )
+        with mock.patch(
+            "jcevns.presets.capture_msvc_environment", return_value=fake_env
+        ) as capture:
+            nmake = Path("C:/VS/nmake.exe")
+            presets = build_configure_presets(kit, info, nmake)
+            for preset in presets:
+                cache = preset["cacheVariables"]
+                self.assertEqual(preset["generator"], "NMake Makefiles")
+                self.assertEqual(cache["CMAKE_MAKE_PROGRAM"], str(nmake))
+                self.assertNotIn("CMAKE_CXX_COMPILER", cache)
+                self.assertNotIn("CMAKE_C_COMPILER", cache)
+                self.assertEqual(cache["CMAKE_BUILD_TYPE"] in ("Debug", "Release"), True)
+                self.assertEqual(preset["environment"]["INCLUDE"], r"C:\VS\include")
+                self.assertEqual(preset["environment"]["LIB"], r"C:\VS\lib")
+                self.assertEqual(preset["environment"]["PATH"], r"C:\VS\bin;$penv{PATH}")
+            build_presets = build_build_presets(kit, info, nmake, presets)
+            for build_preset, configure_preset in zip(build_presets, presets):
+                self.assertEqual(
+                    build_preset["name"], configure_preset["name"] + "-build"
+                )
+                self.assertEqual(build_preset["configurePreset"], configure_preset["name"])
+                self.assertEqual(
+                    build_preset["environment"], configure_preset["environment"]
+                )
+                self.assertNotIn("configuration", build_preset)
+            self.assertGreaterEqual(capture.call_count, 1)
+
+            jom = Path("C:/VS/jom.exe")
+            presets = build_configure_presets(kit, info, jom)
+            self.assertTrue(all(p["generator"] == "NMake Makefiles JOM" for p in presets))
+            self.assertTrue(all(p["cacheVariables"]["CMAKE_MAKE_PROGRAM"] == str(jom) for p in presets))
+
+            msbuild = Path(
+                "C:/Microsoft Visual Studio/18/Community/MSBuild/Current/Bin/MSBuild.exe"
+            )
+            presets = build_configure_presets(kit, info, msbuild)
+            for preset in presets:
+                cache = preset["cacheVariables"]
+                self.assertEqual(preset["generator"], "Visual Studio 18 2026")
+                self.assertNotIn("CMAKE_MAKE_PROGRAM", cache)
+                self.assertNotIn("CMAKE_CXX_COMPILER", cache)
+                self.assertNotIn("CMAKE_C_COMPILER", cache)
+                self.assertNotIn("CMAKE_BUILD_TYPE", cache)
+                self.assertNotIn("environment", preset)
+            build_presets = build_build_presets(kit, info, msbuild, presets)
+            self.assertEqual(
+                [preset.get("configuration") for preset in build_presets],
+                ["Debug", "Release"],
+            )
+            self.assertTrue(all("environment" not in preset for preset in build_presets))
+
+            # 显式覆盖：即使 constructor 是 nmake，也可以强制用 VS 生成器。
+            kit.generator = "Visual Studio 18 2026"
+            presets = build_configure_presets(kit, info, nmake)
+            self.assertTrue(all(p["generator"] == "Visual Studio 18 2026" for p in presets))
+            self.assertTrue(all("CMAKE_MAKE_PROGRAM" not in p["cacheVariables"] for p in presets))
 
     def test_merge_preserves_other_presets_and_replaces_same_name(self) -> None:
         info = resolve_compiler(self.kit.compiler)
@@ -125,6 +238,37 @@ class PresetTests(unittest.TestCase):
         # 原数据不能被就地修改。
         self.assertEqual(existing["configurePresets"][1]["generator"], "Old")
 
+    def test_merge_build_presets_preserves_user_and_replaces_managed(self) -> None:
+        info = resolve_compiler(self.kit.compiler)
+        new_configure = build_configure_presets(self.kit, info, self.tc.ninja)
+        new_build = build_build_presets(
+            self.kit, info, self.tc.ninja, new_configure
+        )
+        existing = {
+            "version": 3,
+            "configurePresets": [],
+            "buildPresets": [
+                {"name": "user-build", "configurePreset": "user-preset"},
+                {
+                    "name": "jcevns-kit-debug-build",
+                    "configurePreset": "old",
+                    "stale": True,
+                },
+            ],
+        }
+        merged = merge_configure_presets(existing, new_configure, new_build)
+        names = [preset["name"] for preset in merged["buildPresets"]]
+        self.assertEqual(
+            names,
+            [
+                "user-build",
+                "jcevns-kit-debug-build",
+                "jcevns-kit-release-build",
+            ],
+        )
+        self.assertNotIn("stale", merged["buildPresets"][1])
+        self.assertEqual(existing["buildPresets"][1]["configurePreset"], "old")
+
     def test_write_merges_and_is_idempotent(self) -> None:
         target = self.project / PRESETS_FILENAME
         target.write_text(
@@ -147,6 +291,11 @@ class PresetTests(unittest.TestCase):
             ["user-preset", "jcevns-kit-debug", "jcevns-kit-release"],
         )
         self.assertEqual(data["version"], 3)
+        build_names = [item["name"] for item in data["buildPresets"]]
+        self.assertEqual(
+            build_names,
+            ["jcevns-kit-debug-build", "jcevns-kit-release-build"],
+        )
 
         # 另一套 kit 的预设保留，追加新 kit。
         tc_b = make_toolchain(self.tmp, "b")
@@ -171,6 +320,9 @@ class PresetTests(unittest.TestCase):
                 "jcevns-kit-b-release",
             ],
         )
+        build_names = [item["name"] for item in data["buildPresets"]]
+        self.assertIn("jcevns-kit-debug-build", build_names)
+        self.assertIn("jcevns-kit-b-debug-build", build_names)
 
     def test_existing_invalid_files(self) -> None:
         target = self.project / PRESETS_FILENAME

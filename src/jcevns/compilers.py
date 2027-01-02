@@ -1,13 +1,13 @@
 """编译器与构建器路径识别。
 
-第一版只处理自带 bin/include/lib、可以靠 PATH 切换的 GCC / Clang
-（包括 MinGW、llvm-mingw 和类 Unix 系统上的 gcc/clang）。
-MSVC 的 cl.exe 需要 vcvars 设置 INCLUDE/LIB，留到后续版本。
+支持自带 bin/include/lib 的 GCC / Clang（MinGW、llvm-mingw、类 Unix 的
+gcc/clang），以及需要 vcvars64 环境的 MSVC cl.exe。
 """
 
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -24,12 +24,14 @@ class CompilerInfo:
     bin_dir:    可执行文件所在目录，会被加入 PATH
     root:       编译器根目录（bin 的上一级，如 .../mingw64）
     kind:       gcc / clang / msvc
+    vcvars:     MSVC 的 vcvars64.bat 路径；非 MSVC 为 None
     """
 
     executable: Path
     bin_dir: Path
     root: Path
     kind: str
+    vcvars: Path | None = None
 
 
 def _exe_suffix() -> str:
@@ -55,8 +57,8 @@ def _classify_name(name: str) -> str | None:
     if stem == "cl":
         return "msvc"
     if "clang" in stem:
-        # clang-cl 走 MSVC 兼容环境，不支持靠 PATH 直接切换。
-        return "msvc" if stem.endswith("clang-cl") else "clang"
+        # clang-cl 需要另一套 MSVC 兼容参数支持，目前单独留 TODO。
+        return "clang-cl" if stem.endswith("clang-cl") else "clang"
     if stem.endswith("g++") or stem.endswith("gcc"):
         return "gcc"
     return None
@@ -120,6 +122,49 @@ def _find_in_directory(directory: Path) -> Path | None:
     return sorted(candidates, key=rank)[0]
 
 
+def _version_key(text: str) -> tuple[int, ...]:
+    numbers = tuple(int(part) for part in re.findall(r"\d+", text))
+    return numbers or (0,)
+
+
+def _find_msvc_in_layout(directory: Path) -> Path | None:
+    """在常见的 MSVC 目录形态中查找 cl.exe。
+
+    支持：cl.exe 所在目录、VS 安装根目录（VC/Tools/MSVC/<版本>）、
+    MSVC 版本目录（bin/Hostx64/x64/cl.exe）、版本下的 bin 目录
+    （Hostx64/x64/cl.exe）。只支持 x64 工具链。
+    """
+    direct = directory / "cl.exe"
+    if _is_executable(direct):
+        return direct
+
+    candidates: list[tuple[tuple[int, ...], Path]] = []
+    msvc_root = directory / "VC" / "Tools" / "MSVC"
+    if msvc_root.is_dir():
+        for version_dir in msvc_root.iterdir():
+            candidate = version_dir / "bin" / "Hostx64" / "x64" / "cl.exe"
+            if _is_executable(candidate):
+                candidates.append((_version_key(version_dir.name), candidate))
+    for candidate in (
+        directory / "bin" / "Hostx64" / "x64" / "cl.exe",
+        directory / "Hostx64" / "x64" / "cl.exe",
+    ):
+        if _is_executable(candidate):
+            candidates.append(((0,), candidate))
+    if not candidates:
+        return None
+    return max(candidates, key=lambda item: item[0])[1]
+
+
+def _find_vcvars64(executable: Path) -> Path | None:
+    """从 cl.exe 向上查找 Visual Studio 的 vcvars64.bat。"""
+    for ancestor in (executable.parent, *executable.parents):
+        candidate = ancestor / "VC" / "Auxiliary" / "Build" / "vcvars64.bat"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def resolve_compiler(path_value: str) -> CompilerInfo:
     """识别用户给的编译器路径。
 
@@ -131,8 +176,10 @@ def resolve_compiler(path_value: str) -> CompilerInfo:
         raise JcevnsError(f"编译器路径不存在：{path}")
 
     if path.is_dir():
-        bin_dir = path / "bin" if (path / "bin").is_dir() else path
-        executable = _find_in_directory(bin_dir)
+        executable = _find_msvc_in_layout(path)
+        if executable is None:
+            bin_dir = path / "bin" if (path / "bin").is_dir() else path
+            executable = _find_in_directory(bin_dir)
         if executable is None:
             raise JcevnsError(
                 f"无法识别编译器：{path} 里找不到 g++、clang++、gcc、clang 或 cl.exe"
@@ -149,12 +196,29 @@ def resolve_compiler(path_value: str) -> CompilerInfo:
         )
     if not _is_executable(executable):
         raise JcevnsError(f"编译器不是可执行文件：{executable}")
-    if kind == "msvc":
-        # TODO: 可扩展：MSVC 需要定位 vcvars64.bat（或 Visual Studio 生成器），
-        # 并生成 INCLUDE / LIB / Windows SDK 环境；目前尚未实现。
-        raise JcevnsError("MSVC 仍在开发中；目前支持 MinGW / Clang")
+    if kind == "clang-cl":
+        # TODO: 可扩展：clang-cl 走 MSVC 兼容环境，需要专门的编译器/参数识别。
+        raise JcevnsError("clang-cl 仍在开发中；目前支持 MSVC cl.exe、MinGW/GCC、Clang")
 
     bin_dir = executable.parent
+    if kind == "msvc":
+        if os.name != "nt":
+            raise JcevnsError("MSVC 只在 Windows 上受支持")
+        vcvars = _find_vcvars64(executable)
+        if vcvars is None:
+            raise JcevnsError(
+                "找不到 vcvars64.bat：请让 --compiler 指向 Visual Studio 的 cl.exe、"
+                f"其所在目录或 Visual Studio 安装目录：{executable}"
+            )
+        root = vcvars.parents[3] if len(vcvars.parents) > 3 else bin_dir
+        return CompilerInfo(
+            executable=executable,
+            bin_dir=bin_dir,
+            root=root,
+            kind="msvc",
+            vcvars=vcvars,
+        )
+
     root = bin_dir.parent if bin_dir.name.lower() == "bin" else bin_dir
     return CompilerInfo(executable=executable, bin_dir=bin_dir, root=root, kind=kind)
 
@@ -173,7 +237,7 @@ def resolve_constructor(path_value: str) -> Path:
                 return candidate
         raise JcevnsError(
             "构建器目录里找不到受支持的构建器"
-            "（ninja / ninja-build / mingw32-make / make / gmake）："
+            "（ninja / ninja-build / nmake / jom / msbuild / mingw32-make / make / gmake）："
             f"{path}"
         )
 
@@ -187,6 +251,9 @@ def resolve_constructor(path_value: str) -> Path:
 _BUILDER_KINDS: dict[str, str] = {
     "ninja": "ninja",
     "ninja-build": "ninja",
+    "nmake": "nmake",
+    "jom": "jom",
+    "msbuild": "msbuild",
     "mingw32-make": "mingw-make",
     "make": "make",
     "gmake": "make",
@@ -201,7 +268,7 @@ def _builder_stem(path: Path) -> str:
 def classify_builder(constructor: Path) -> str | None:
     """按文件名识别构建器类型；无法识别返回 None。
 
-    # TODO: 可扩展：接入 NMake / JOM 等 MSVC 侧构建器时，在这里登记名称，
+    # TODO: 可扩展：接入新的 CMake 生成器/构建器时，在这里登记名称，
     # 并在 cmake_generator_for_builder() 中映射到对应的 CMake 生成器。
     """
     return _BUILDER_KINDS.get(_builder_stem(constructor))
@@ -211,12 +278,53 @@ def builder_discovery_names() -> tuple[str, ...]:
     """在目录中查找构建器时依次尝试的文件名。"""
     suffix = _exe_suffix()
     if os.name == "nt":
-        names = ("ninja", "ninja-build", "mingw32-make", "make", "gmake")
+        names = (
+            "ninja",
+            "ninja-build",
+            "nmake",
+            "jom",
+            "msbuild",
+            "mingw32-make",
+            "make",
+            "gmake",
+        )
     else:
-        # TODO: 可扩展：这里默认 make 是 Unix Makefiles 的构建器；
-        # 如要支持 NMake / JOM / MSYS Makefiles，需要增加它们的查找和生成器规则。
         names = ("ninja", "ninja-build", "make", "gmake", "mingw32-make")
     return tuple(f"{name}{suffix}" for name in names)
+
+
+_VS_VERSION_GENERATORS: dict[str, str] = {
+    "2015": "Visual Studio 14 2015",
+    "2017": "Visual Studio 15 2017",
+    "2019": "Visual Studio 16 2019",
+    "2022": "Visual Studio 17 2022",
+    "2026": "Visual Studio 18 2026",
+    "14": "Visual Studio 14 2015",
+    "15": "Visual Studio 15 2017",
+    "16": "Visual Studio 16 2019",
+    "17": "Visual Studio 17 2022",
+    "18": "Visual Studio 18 2026",
+}
+
+
+def visual_studio_generator_for_msbuild(msbuild: Path) -> str | None:
+    """从 ...\\Microsoft Visual Studio\\<版本>\\...\\MSBuild.exe 推断生成器。"""
+    parts = list(msbuild.parts)
+    for index, part in enumerate(parts[:-1]):
+        if part.casefold() == "microsoft visual studio":
+            return _VS_VERSION_GENERATORS.get(parts[index + 1].casefold())
+    return None
+
+
+def _looks_like_msys_make(constructor: Path) -> bool:
+    """判断 Windows 上的 make/gmake 是否来自 MSYS 环境。"""
+    parts = [part.casefold() for part in constructor.parts]
+    if any("msys" in part for part in parts):
+        return True
+    return (
+        constructor.parent.name.casefold() == "bin"
+        and constructor.parent.parent.name.casefold() == "usr"
+    )
 
 
 def cmake_generator_for_builder(constructor: Path) -> str | None:
@@ -224,9 +332,13 @@ def cmake_generator_for_builder(constructor: Path) -> str | None:
 
     - ninja / ninja-build -> Ninja
     - mingw32-make -> MinGW Makefiles
-    - make / gmake -> Windows 下按 MinGW Makefiles，类 Unix 下按 Unix Makefiles
+    - make / gmake -> Windows 下 MSYS 路径用 MSYS Makefiles，否则 MinGW Makefiles；
+      类 Unix 下用 Unix Makefiles
+    - nmake -> NMake Makefiles
+    - jom -> NMake Makefiles JOM
+    - msbuild -> 按所在 Visual Studio 版本推断 Visual Studio 生成器
 
-    TODO: 可扩展：NMake Makefiles、NMake Makefiles JOM、MSYS Makefiles 等。
+    TODO: 可扩展：其它 CMake 生成器 / 其它构建器。
     """
     kind = classify_builder(constructor)
     if kind == "ninja":
@@ -234,8 +346,41 @@ def cmake_generator_for_builder(constructor: Path) -> str | None:
     if kind == "mingw-make":
         return "MinGW Makefiles"
     if kind == "make":
-        return "MinGW Makefiles" if os.name == "nt" else "Unix Makefiles"
+        if os.name == "nt":
+            return "MSYS Makefiles" if _looks_like_msys_make(constructor) else "MinGW Makefiles"
+        return "Unix Makefiles"
+    if kind == "nmake":
+        return "NMake Makefiles"
+    if kind == "jom":
+        return "NMake Makefiles JOM"
+    if kind == "msbuild":
+        return visual_studio_generator_for_msbuild(constructor)
     return None
+
+
+_GENERATOR_NAMES = {
+    "Ninja",
+    "MinGW Makefiles",
+    "NMake Makefiles",
+    "NMake Makefiles JOM",
+    "MSYS Makefiles",
+    "Unix Makefiles",
+}
+_VISUAL_STUDIO_GENERATOR_RE = re.compile(r"^Visual Studio \d{1,2} \d{4}$")
+
+
+def validate_generator(value: str) -> str:
+    """校验显式 --generator 覆盖值；空字符串表示自动判断。"""
+    text = value.strip()
+    if not text:
+        return ""
+    if text in _GENERATOR_NAMES or _VISUAL_STUDIO_GENERATOR_RE.match(text):
+        return text
+    raise JcevnsError(
+        f"不支持的 CMake 生成器：{value}。支持 Ninja、MinGW Makefiles、"
+        "NMake Makefiles、NMake Makefiles JOM、MSYS Makefiles、Unix Makefiles，"
+        "以及 Visual Studio <版本> <年份>（例如 Visual Studio 18 2026）"
+    )
 
 
 def is_ninja_constructor(constructor: Path) -> bool:

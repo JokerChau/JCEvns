@@ -10,13 +10,16 @@ from typing import Any, Sequence
 from .compilers import (
     CompilerInfo,
     cmake_generator_for_builder,
+    classify_builder,
     resolve_compiler,
     resolve_constructor,
     sibling_compilers,
+    validate_generator,
 )
 from .errors import JcevnsError
 from .languages import get_language
 from .models import Kit
+from .msvc import capture_msvc_environment
 
 PRESETS_VERSION = 3
 PRESETS_FILENAME = "CMakeUserPresets.json"
@@ -31,65 +34,180 @@ def preset_names(kit_name: str) -> dict[str, str]:
     }
 
 
+def _generator_plan(
+    kit: Kit,
+    compiler: CompilerInfo,
+    constructor: Path,
+) -> tuple[str, dict[str, str], dict[str, str], bool]:
+    """解析生成器、公共 cache 变量、MSVC 额外环境和是否多配置。"""
+    if kit.generator:
+        generator = validate_generator(kit.generator)
+    else:
+        generator = cmake_generator_for_builder(constructor)
+        if generator is None:
+            if classify_builder(constructor) == "msbuild":
+                raise JcevnsError(
+                    "无法从 MSBuild 路径推断 Visual Studio 版本；请用 --generator "
+                    "显式指定生成器，例如 --generator \"Visual Studio 18 2026\""
+                )
+            raise JcevnsError(
+                "无法识别这个构建器，无法生成 CMake 预设（支持 ninja、mingw32-make、"
+                f"make、gmake、nmake、jom、msbuild）；也可用 --generator 显式指定：{constructor}"
+            )
+
+    is_visual_studio = generator.startswith("Visual Studio ")
+    msvc_only = generator in ("NMake Makefiles", "NMake Makefiles JOM") or is_visual_studio
+    non_msvc_only = generator in (
+        "MinGW Makefiles",
+        "MSYS Makefiles",
+        "Unix Makefiles",
+    )
+    if msvc_only and compiler.kind != "msvc":
+        raise JcevnsError(
+            f"CMake 生成器 “{generator}” 需要 MSVC 编译器（cl.exe）；"
+            f"当前 kit 的编译器是 {compiler.kind}"
+        )
+    if non_msvc_only and compiler.kind == "msvc":
+        raise JcevnsError(
+            f"CMake 生成器 “{generator}” 不能和 MSVC 编译器一起使用；"
+            "MSVC 请用 Ninja、NMake Makefiles、NMake Makefiles JOM 或 Visual Studio 生成器"
+        )
+
+    cache_common: dict[str, str] = {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+    }
+    # Visual Studio 生成器由 CMake 自己使用 MSBuild，不写入 CMAKE_MAKE_PROGRAM。
+    if not is_visual_studio:
+        cache_common["CMAKE_MAKE_PROGRAM"] = str(constructor)
+
+    if compiler.kind == "msvc":
+        # MSVC 的 cl.exe 由 CMake 从环境/PATH 中探测，尤其 Visual Studio
+        # 生成器会自己选择工具集，因此不写 CMAKE_C/CXX_COMPILER。
+        pass
+    else:
+        c_compiler, cxx_compiler = sibling_compilers(compiler)
+        if c_compiler is not None:
+            cache_common["CMAKE_C_COMPILER"] = str(c_compiler)
+        if cxx_compiler is not None:
+            cache_common["CMAKE_CXX_COMPILER"] = str(cxx_compiler)
+        if not c_compiler and not cxx_compiler:
+            raise JcevnsError("没有找到可写入 CMake 预设的 C / C++ 编译器")
+    if kit.libraries:
+        cache_common["CMAKE_PREFIX_PATH"] = ";".join(kit.libraries)
+
+    environment: dict[str, str] = {}
+    if compiler.kind == "msvc" and not is_visual_studio:
+        if compiler.vcvars is None:
+            raise JcevnsError("MSVC 配置缺少 vcvars64.bat；请重新设置 --compiler")
+        msvc_env = capture_msvc_environment(compiler.vcvars)
+        environment.update(msvc_env.variables)
+        if msvc_env.path_entries:
+            environment["PATH"] = (
+                ";".join(msvc_env.path_entries) + ";$penv{PATH}"
+            )
+
+    return generator, cache_common, environment, is_visual_studio
+
+
 def build_configure_presets(
     kit: Kit,
     compiler: CompilerInfo,
     constructor: Path,
 ) -> list[dict[str, Any]]:
     """构造 Debug / Release 两个 configure preset。"""
-    generator = cmake_generator_for_builder(constructor)
-    if generator is None:
-        # TODO: 可扩展：按构建器类型支持 NMake / JOM / Visual Studio 生成器，
-        # 或允许 kit 额外保存 generator 字段。
-        raise JcevnsError(
-            "无法识别这个构建器，无法生成 CMake 预设（支持 ninja、"
-            f"mingw32-make、make、gmake）：{constructor}"
-        )
-
-    c_compiler, cxx_compiler = sibling_compilers(compiler)
-    cache_common: dict[str, str] = {
-        "CMAKE_MAKE_PROGRAM": str(constructor),
-        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
-    }
-    if c_compiler is not None:
-        cache_common["CMAKE_C_COMPILER"] = str(c_compiler)
-    if cxx_compiler is not None:
-        cache_common["CMAKE_CXX_COMPILER"] = str(cxx_compiler)
-    if not c_compiler and not cxx_compiler:
-        raise JcevnsError("没有找到可写入 CMake 预设的 C / C++ 编译器")
-    if kit.libraries:
-        cache_common["CMAKE_PREFIX_PATH"] = ";".join(kit.libraries)
-
+    generator, cache_common, environment, is_visual_studio = _generator_plan(
+        kit, compiler, constructor
+    )
     names = preset_names(kit.name)
     presets: list[dict[str, Any]] = []
     for build_type, key in (("Debug", "debug"), ("Release", "release")):
         cache_variables = dict(cache_common)
-        cache_variables["CMAKE_BUILD_TYPE"] = build_type
-        presets.append(
-            {
-                "name": names[key],
-                "displayName": f"{kit.name} {build_type} (JCEvns)",
-                "generator": generator,
-                "binaryDir": f"${{sourceDir}}/out/build/{names[key]}",
-                "cacheVariables": cache_variables,
-            }
-        )
+        if not is_visual_studio:
+            cache_variables["CMAKE_BUILD_TYPE"] = build_type
+        preset: dict[str, Any] = {
+            "name": names[key],
+            "displayName": f"{kit.name} {build_type} (JCEvns)",
+            "generator": generator,
+            "binaryDir": f"${{sourceDir}}/out/build/{names[key]}",
+            "cacheVariables": cache_variables,
+        }
+        if environment:
+            preset["environment"] = dict(environment)
+        presets.append(preset)
     return presets
+
+
+def build_build_presets(
+    kit: Kit,
+    compiler: CompilerInfo,
+    constructor: Path,
+    configure_presets: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """为 configure preset 构造对应的 build preset。
+
+    MSVC 的 makefile 类生成器在真正编译时也需要 INCLUDE/LIB 等环境；
+    configure preset 的 environment 只作用于 configure 阶段，所以 build
+    preset 必须再带一份环境。Visual Studio 生成器是多配置的，用
+    build preset 的 configuration 字段明确 Debug / Release。
+    """
+    _, _, environment, is_visual_studio = _generator_plan(
+        kit, compiler, constructor
+    )
+    presets: list[dict[str, Any]] = []
+    for configure in configure_presets:
+        name = configure["name"]
+        build_type = "Release" if name.endswith("-release") else "Debug"
+        preset: dict[str, Any] = {
+            "name": f"{name}-build",
+            "displayName": f"{kit.name} {build_type} Build (JCEvns)",
+            "configurePreset": name,
+        }
+        if is_visual_studio:
+            preset["configuration"] = build_type
+        if environment:
+            preset["environment"] = dict(environment)
+        presets.append(preset)
+    return presets
+
+
+def _merge_preset_array(
+    existing: list[Any],
+    new_presets: Sequence[dict[str, Any]],
+) -> list[Any]:
+    new_by_name = {preset["name"]: preset for preset in new_presets}
+    added: set[str] = set()
+    merged: list[Any] = []
+    for preset in existing:
+        if isinstance(preset, dict) and preset.get("name") in new_by_name:
+            name = preset["name"]
+            merged.append(new_by_name[name])
+            added.add(name)
+        else:
+            merged.append(preset)
+    for preset in new_presets:
+        if preset["name"] not in added:
+            merged.append(preset)
+            added.add(preset["name"])
+    return merged
 
 
 def merge_configure_presets(
     existing: dict[str, Any] | None,
     new_presets: Sequence[dict[str, Any]],
+    new_build_presets: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """把新预设合并进已有的 CMakeUserPresets 数据。
+    """把新的 configure/build 预设合并进已有的 CMakeUserPresets 数据。
 
-    只覆盖同名（jcevns-<kit>-debug/release）的预设，保留其它用户的预设。
+    只覆盖同名（jcevns-<kit>-...）的预设，保留其它用户的预设。
     """
     if existing is None:
-        return {
+        merged: dict[str, Any] = {
             "version": PRESETS_VERSION,
             "configurePresets": list(new_presets),
         }
+        if new_build_presets is not None:
+            merged["buildPresets"] = list(new_build_presets)
+        return merged
 
     version = existing.get("version")
     if not isinstance(version, int) or version < PRESETS_VERSION:
@@ -102,24 +220,16 @@ def merge_configure_presets(
     if not isinstance(raw_configure, list):
         raise JcevnsError(f"已有的 {PRESETS_FILENAME} 中 configurePresets 不是数组")
 
-    new_by_name = {preset["name"]: preset for preset in new_presets}
-    added: set[str] = set()
-    merged_configure: list[Any] = []
-    for preset in raw_configure:
-        if isinstance(preset, dict) and preset.get("name") in new_by_name:
-            name = preset["name"]
-            merged_configure.append(new_by_name[name])
-            added.add(name)
-        else:
-            merged_configure.append(preset)
-    for preset in new_presets:
-        if preset["name"] not in added:
-            merged_configure.append(preset)
-            added.add(preset["name"])
-
     merged = dict(existing)
     merged["version"] = version
-    merged["configurePresets"] = merged_configure
+    merged["configurePresets"] = _merge_preset_array(raw_configure, new_presets)
+    if new_build_presets is not None:
+        raw_build = existing.get("buildPresets", [])
+        if not isinstance(raw_build, list):
+            raise JcevnsError(
+                f"已有的 {PRESETS_FILENAME} 中 buildPresets 不是数组"
+            )
+        merged["buildPresets"] = _merge_preset_array(raw_build, new_build_presets)
     return merged
 
 
@@ -140,6 +250,9 @@ def write_cmake_user_presets(project_dir: Path, kit: Kit) -> Path:
     compiler = resolve_compiler(kit.compiler)
     constructor = resolve_constructor(kit.constructor)
     new_presets = build_configure_presets(kit, compiler, constructor)
+    new_build_presets = build_build_presets(
+        kit, compiler, constructor, new_presets
+    )
 
     target = project_dir / PRESETS_FILENAME
     existing: dict[str, Any] | None = None
@@ -152,7 +265,7 @@ def write_cmake_user_presets(project_dir: Path, kit: Kit) -> Path:
             raise JcevnsError(f"已有的 {target} 顶层必须是 JSON 对象")
         existing = raw
 
-    merged = merge_configure_presets(existing, new_presets)
+    merged = merge_configure_presets(existing, new_presets, new_build_presets)
     text = json.dumps(merged, ensure_ascii=False, indent=2) + "\n"
 
     temp_path = target.with_name(f"{target.name}.tmp-{os.getpid()}")

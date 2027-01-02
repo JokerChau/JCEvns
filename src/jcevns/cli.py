@@ -128,6 +128,10 @@ def build_parser() -> tuple[JcevnsArgumentParser, dict[str, argparse.ArgumentPar
         "--library", "-L", nargs="*", action="extend", default=None, metavar="PATH",
         help="库目录，可写多个或多次；省略表示没有库",
     )
+    p.add_argument(
+        "--generator", "-g", default=None, metavar="NAME",
+        help="可选：显式指定 CMake 生成器（如 'Visual Studio 18 2026'、'MSYS Makefiles'）；省略时按构建器自动判断",
+    )
     p.set_defaults(func=cmd_add)
 
     # ---- set ---------------------------------------------------------------
@@ -149,6 +153,10 @@ def build_parser() -> tuple[JcevnsArgumentParser, dict[str, argparse.ArgumentPar
     p.add_argument(
         "--library", "-L", nargs="*", action="extend", default=None, metavar="PATH",
         help="全量替换库目录（原有库会被删除）；只写 -L 不带值表示清空库",
+    )
+    p.add_argument(
+        "--generator", "-g", default=None, metavar="NAME",
+        help="显式指定 CMake 生成器；传空字符串表示恢复按构建器自动判断",
     )
     p.set_defaults(func=cmd_set)
 

@@ -20,6 +20,7 @@ class Kit:
     language: str = ""
     compiler: str = ""
     constructor: str = ""
+    generator: str = ""
     libraries: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -27,6 +28,7 @@ class Kit:
             "language": self.language,
             "compiler": self.compiler,
             "constructor": self.constructor,
+            "generator": self.generator,
             "libraries": list(self.libraries),
         }
 
@@ -52,10 +54,16 @@ class Kit:
             language=text_field("language"),
             compiler=text_field("compiler"),
             constructor=text_field("constructor"),
+            generator=text_field("generator"),
             libraries=list(raw_libraries),
         )
 
     def is_empty(self) -> bool:
         """是否已经被 clear 成空壳。"""
-        return not (self.language or self.compiler or self.constructor or self.libraries)
-
+        return not (
+            self.language
+            or self.compiler
+            or self.constructor
+            or self.generator
+            or self.libraries
+        )

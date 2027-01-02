@@ -69,6 +69,38 @@ class AddAndSetTests(CommandTestBase):
         self.assertEqual(kit.constructor, str(self.tc.ninja))
         self.assertEqual(kit.libraries, [])
 
+    def test_add_set_generator_override(self) -> None:
+        code, _, err = run_cli(
+            add_kit_args(self.tc, "genkit") + ["--generator", "MSYS Makefiles"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.kits()["genkit"].generator, "MSYS Makefiles")
+
+        code, _, err = run_cli(
+            [
+                "set", "--kitname", "genkit",
+                "--generator", "Visual Studio 18 2026",
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(
+            self.kits()["genkit"].generator, "Visual Studio 18 2026"
+        )
+
+        before = ConfigStore().load()
+        code, _, err = run_cli(
+            ["set", "--kitname", "genkit", "--generator", "Not A Generator"]
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("不支持的 CMake 生成器", err)
+        self.assertEqual(ConfigStore().load(), before)
+
+        code, _, err = run_cli(
+            ["set", "--kitname", "genkit", "--generator", ""]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.kits()["genkit"].generator, "")
+
     def test_duplicate_add(self) -> None:
         self.add_kit()
         before = ConfigStore().load()
@@ -181,13 +213,20 @@ class AddAndSetTests(CommandTestBase):
 class DelAndClearTests(CommandTestBase):
     def test_clear_keeps_name_then_set_restores(self) -> None:
         self.add_kit("kit")
+        code, _, err = run_cli(
+            ["set", "--kitname", "kit", "--generator", "MSYS Makefiles"]
+        )
+        self.assertEqual(code, 0, err)
         code, out, err = run_cli(["clear", "kit"])
         self.assertEqual(code, 0, err)
         self.assertIn("已清空配置：kit", out)
         kits = self.kits()
         self.assertIn("kit", kits)
         kit = kits["kit"]
-        self.assertEqual((kit.language, kit.compiler, kit.constructor, kit.libraries), ("", "", "", []))
+        self.assertEqual(
+            (kit.language, kit.compiler, kit.constructor, kit.generator, kit.libraries),
+            ("", "", "", "", []),
+        )
         self.assertTrue(kit.is_empty())
 
         # 清空后 use 会提示先补全。

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import shlex
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Iterable, Mapping, Sequence
 
 from .compilers import (
@@ -13,6 +13,7 @@ from .compilers import (
 )
 from .errors import JcevnsError
 from .languages import get_language
+from .msvc import capture_msvc_environment
 from .models import Kit
 
 
@@ -23,6 +24,7 @@ class KitEnvironment:
     variables: dict[str, str]
     path_entries: tuple[str, ...]
     cmake_prefix_entries: tuple[str, ...]
+    extra_variables: dict[str, str] = field(default_factory=dict)
 
 
 def _is_case_insensitive() -> bool:
@@ -102,7 +104,20 @@ def build_kit_environment(kit: Kit) -> KitEnvironment:
 
     libraries = _dedupe(kit.libraries, _is_case_insensitive())
 
-    path_entries = [str(compiler.bin_dir), str(constructor.parent)]
+    extra_variables: dict[str, str] = {}
+    extra_path_entries: list[str] = []
+    if compiler.kind == "msvc":
+        if compiler.vcvars is None:
+            raise JcevnsError("MSVC 配置缺少 vcvars64.bat；请重新设置 --compiler")
+        msvc_env = capture_msvc_environment(compiler.vcvars)
+        extra_variables = dict(msvc_env.variables)
+        extra_path_entries = list(msvc_env.path_entries)
+
+    path_entries = [
+        str(compiler.bin_dir),
+        *extra_path_entries,
+        str(constructor.parent),
+    ]
     # 可扩展：不同语言 / 库可能需要额外运行目录。当前约定是库根目录下
     # 的 bin/ 存在就加入 PATH（Qt 套件就是这种布局）。
     # TODO: 可扩展：Linux/macOS 动态库运行时路径（LD_LIBRARY_PATH /
@@ -125,11 +140,15 @@ def build_kit_environment(kit: Kit) -> KitEnvironment:
         "JCEVNS_LIBRARIES": libraries_value,
         "JCEVNS_PATH": path_value,
         "JCEVNS_CMAKE_PREFIX_PATH": cmake_prefix_value,
+        "JCEVNS_EXTRA_ENV": os.pathsep.join(
+            sorted(extra_variables, key=str.casefold)
+        ),
     }
     return KitEnvironment(
         variables=variables,
         path_entries=tuple(path_entries),
         cmake_prefix_entries=tuple(libraries),
+        extra_variables=extra_variables,
     )
 
 
@@ -155,6 +174,22 @@ def build_child_environment(
     else:
         result.pop("CMAKE_PREFIX_PATH", None)
 
+    # MSVC 的额外变量（INCLUDE/LIB/LIBPATH 等）需要根据上一次 kit 的清单清理，
+    # 否则从 MSVC 切回 MinGW 时旧值会残留。只清理当前 kit 不提供的旧条目。
+    old_extra = split_path_list(base.get("JCEVNS_EXTRA_ENV"))
+    new_extra_keys = {key.casefold() for key in kit_env.extra_variables}
+    fixed_keys = {key.casefold() for key in kit_env.variables}
+    for name in old_extra:
+        if name.casefold() in new_extra_keys or name.casefold() in fixed_keys:
+            continue
+        for existing in [key for key in result if key.casefold() == name.casefold()]:
+            result.pop(existing, None)
+
+    for name, value in kit_env.extra_variables.items():
+        for existing in [key for key in result if key.casefold() == name.casefold()]:
+            result.pop(existing, None)
+        result[name] = value
+
     result.update(kit_env.variables)
     return result
 
@@ -165,8 +200,31 @@ def activation_overrides(
 ) -> dict[str, str | None]:
     """只取出 use 需要改动的变量；None 表示需要取消该变量。"""
     full = build_child_environment(kit_env, base)
-    keys = ["PATH", "CMAKE_PREFIX_PATH", *kit_env.variables.keys()]
-    return {key: full.get(key) for key in keys}
+    old_extra = split_path_list(base.get("JCEVNS_EXTRA_ENV"))
+    new_extra_keys = {key.casefold() for key in kit_env.extra_variables}
+    fixed_keys = {key.casefold() for key in kit_env.variables}
+    removed = [
+        name
+        for name in old_extra
+        if name.casefold() not in new_extra_keys
+        and name.casefold() not in fixed_keys
+    ]
+    keys = [
+        "PATH",
+        "CMAKE_PREFIX_PATH",
+        *kit_env.variables.keys(),
+        *kit_env.extra_variables.keys(),
+        *removed,
+    ]
+    overrides: dict[str, str | None] = {}
+    seen: set[str] = set()
+    for key in keys:
+        folded = key.casefold()
+        if folded in seen:
+            continue
+        seen.add(folded)
+        overrides[key] = full.get(key)
+    return overrides
 
 
 def _powershell_quote(value: str) -> str:

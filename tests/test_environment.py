@@ -162,6 +162,61 @@ class EnvironmentTests(unittest.TestCase):
         self.assertEqual(overrides["JCEVNS_KIT"], "new")
         self.assertEqual(overrides["JCEVNS_LIBRARIES"], "")
 
+    def test_extra_variables_are_applied_and_cleaned_on_switch(self) -> None:
+        def make_env(kit: str, extras: dict[str, str]) -> KitEnvironment:
+            names = os.pathsep.join(sorted(extras, key=str.casefold))
+            return KitEnvironment(
+                variables={
+                    "JCEVNS_KIT": kit,
+                    "JCEVNS_LANGUAGE": "cpp",
+                    "JCEVNS_HOME": "/opt/toolchain",
+                    "JCEVNS_COMPILER": "/opt/toolchain/cl.exe",
+                    "JCEVNS_CONSTRUCTOR": "/opt/toolchain/nmake.exe",
+                    "JCEVNS_LIBRARIES": "",
+                    "JCEVNS_PATH": "/opt/toolchain",
+                    "JCEVNS_CMAKE_PREFIX_PATH": "",
+                    "JCEVNS_EXTRA_ENV": names,
+                },
+                path_entries=("/opt/toolchain",),
+                cmake_prefix_entries=(),
+                extra_variables=extras,
+            )
+
+        msvc_env = make_env(
+            "msvc",
+            {"INCLUDE": "C:\\new\\include", "LIB": "C:\\new\\lib"},
+        )
+        base = {
+            "PATH": "C:\\Windows",
+            "JCEVNS_PATH": "",
+            "JCEVNS_EXTRA_ENV": "INCLUDE;OLDVAR",
+            "INCLUDE": "C:\\old\\include",
+            "OLDVAR": "old-value",
+            "OTHER": "keep-me",
+        }
+        child = build_child_environment(msvc_env, base)
+        self.assertEqual(child["INCLUDE"], "C:\\new\\include")
+        self.assertEqual(child["LIB"], "C:\\new\\lib")
+        self.assertNotIn("OLDVAR", child)
+        self.assertEqual(child["OTHER"], "keep-me")
+        self.assertEqual(child["JCEVNS_EXTRA_ENV"], "INCLUDE;LIB")
+
+        overrides = activation_overrides(msvc_env, base)
+        self.assertEqual(overrides["INCLUDE"], "C:\\new\\include")
+        self.assertEqual(overrides["LIB"], "C:\\new\\lib")
+        self.assertIsNone(overrides["OLDVAR"])
+
+        # 切回没有额外变量的 kit：MSVC 注入的 INCLUDE/LIB 要被取消，其它变量保留。
+        plain_env = make_env("plain", {})
+        child2 = build_child_environment(plain_env, child)
+        self.assertNotIn("INCLUDE", child2)
+        self.assertNotIn("LIB", child2)
+        self.assertEqual(child2["OTHER"], "keep-me")
+        self.assertEqual(child2["JCEVNS_EXTRA_ENV"], "")
+        overrides2 = activation_overrides(plain_env, child)
+        self.assertIsNone(overrides2["INCLUDE"])
+        self.assertIsNone(overrides2["LIB"])
+
     def test_render_activation_quoting(self) -> None:
         path_value = "/a b/bin:/c'd/bin"
         overrides = {
