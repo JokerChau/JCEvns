@@ -7,7 +7,7 @@
 - 名称：JCEvns（命令行入口 `jcevns`）。
 - 定位：按 kit 管理 C/C++ 开发环境（编译器 + 构建器 + 库目录），支持命令行当前终端切换、用户级持久环境、CMake 预设。
 - 仓库：<https://github.com/JokerChau/JCEvns>
-- 当前版本：`0.2.0`；已发布 Release：`v0.2.0`（最新）、`v0.1.2`、`v0.1.1` 和旧的 `v0.1.0`。
+- 当前版本：`0.3.0`；已发布 Release：`v0.3.0`（最新）、`v0.2.0`、`v0.1.2`、`v0.1.1` 和旧的 `v0.1.0`。
 - 许可证：MIT，版权行为 `Copyright (c) 2027 JokerChau`。不要恢复 `JesseMaple`（旧仓库与旧链接已弃用）。
 - 主体语言：Python >= 3.10，无第三方运行依赖；PyInstaller 只在构建独立 exe 时使用。
 - 入口：`src/jcevns/cli.py` 的 `main()`；`python -m jcevns` 与安装后的 `jcevns` 命令等价。
@@ -38,6 +38,7 @@
 - `del`：删除整个 kit 记录；`clear`：清空该 kit 所有字段（language/compiler/constructor/generator 为空、libraries 为空数组）但保留名字。二者带 `--all` 时忽略后面的 kit 名字、作用于全部；指定名字不存在时报错且不修改配置。
 - `use`：只改当前终端环境，不改配置文件；需要先加载 `init` 生成的 shell 函数。`use --ide` 在当前目录生成/合并 `CMakeUserPresets.json`。文件扩展名必须是 `.json`，原计划的 `.txt` 不识别。
 - `global`：写用户级持久环境（Windows 写 `HKCU\Environment`，Linux/macOS 写 `global.sh` 与 bash/zsh 启动文件受管区块）；不修改配置。当前终端不刷新。
+- `global --clear`：撤回 `global` 写入的用户级持久环境，不修改 kit 配置，重复执行安全。Windows 只删除受管的 `JCEVNS_*`、按 `JCEVNS_EXTRA_ENV` 记录的 MSVC 额外变量、`Path` 中的 `%JCEVNS_PATH%`、`CMAKE_PREFIX_PATH` 中被注入的目录；保留用户自己的其它变量和条目。Linux/macOS 删除 `global.sh` 并移除 `.bashrc` / `.bash_profile` / `.bash_login` / `.profile` / `.zshrc` 中的受管区块，保留用户内容。`--clear` 不能同时指定 kit 名称。被 MSVC `global` 覆盖过的用户原有 `INCLUDE` / `LIB` 不会恢复。
 - `Kit` JSON 新增 `generator` 字段；旧配置没有该字段时按空字符串（自动判断）读取。`add` / `set` 的 `--generator` 校验并保存显式生成器，`set --generator ""` 恢复自动；`clear` 清空。允许值：`Ninja`、`MinGW Makefiles`、`NMake Makefiles`、`NMake Makefiles JOM`、`MSYS Makefiles`、`Unix Makefiles`、`Visual Studio <1-2位版本> <4位年份>`。
 - 预设命名：configure preset `jcevns-<kit>-debug`、`jcevns-<kit>-release`；build preset `jcevns-<kit>-debug-build`、`jcevns-<kit>-release-build`。
 - 按构建器自动选 CMake 生成器：`ninja`/`ninja-build` → `Ninja`，`mingw32-make` → `MinGW Makefiles`，`make`/`gmake` → Windows 下路径含 `msys` 或位于 `usr\bin` 时 `MSYS Makefiles`、否则 `MinGW Makefiles`，类 Unix 下 `Unix Makefiles`；`nmake` → `NMake Makefiles`，`jom` → `NMake Makefiles JOM`，`msbuild` → 按路径中的 VS 版本推断（如 `Visual Studio 18 2026`），推断不了时提示用 `--generator`。
@@ -62,7 +63,7 @@
 | `src/jcevns/msvc.py` | 调用 `vcvars64.bat` 捕获 MSVC 额外环境（干净基准环境 + 进程内缓存） |
 | `src/jcevns/environment.py` | `JCEVNS_*`、PATH / `CMAKE_PREFIX_PATH` 合并与 shell 代码生成 |
 | `src/jcevns/shell_integration.py` | `init` 脚本、冻结 exe 识别、启动 shell |
-| `src/jcevns/global_env.py` | Windows 注册表、Linux/macOS 启动文件与 `global.sh` |
+| `src/jcevns/global_env.py` | Windows 注册表、Linux/macOS 启动文件与 `global.sh`；`global --clear` 清理 |
 | `src/jcevns/presets.py` | `CMakeUserPresets.json` 生成 / 合并 |
 | `scripts/build.py` | 构建 wheel 到 `result/` |
 | `scripts/build_exe.py`、`scripts/entrypoint.py` | PyInstaller 独立 exe 与压缩包 |
@@ -107,7 +108,7 @@ py -m unittest discover -s tests -v
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-- 当前共 79 项；涉及 PowerShell 5.1 当前会话切换、伪造 winreg 写入、伪造 `vcvars64.bat` 捕获和假 VS 目录解析的测试只在 Windows 运行，bash/global 脚本测试在 Linux/macOS/Git Bash 可运行。
+- 当前共 89 项；涉及 PowerShell 5.1 当前会话切换、伪造 winreg 写入、伪造 `vcvars64.bat` 捕获和假 VS 目录解析的测试只在 Windows 运行，bash/global 脚本测试在 Linux/macOS/Git Bash 可运行。`global --clear` 的 Windows 清理用假 winreg 测试，POSIX 清理用临时 home 与真实文件测试。
 - 测试必须通过 `JCEVNS_CONFIG_DIR` 隔离配置；不要读取或修改真实用户配置、用户环境变量或真实注册表。Windows 注册表写入用假 `winreg` 测试。
 - 修改行为至少补相应单元测试；涉及真实 Shell、真实编译器、真实 CMake 的改动要说明手工验证结果。
 
@@ -120,7 +121,7 @@ py scripts\build_exe.py
 
 - `result/` 是本地构建目录，已被 `.gitignore` 忽略；不要提交里面的 wheel/exe/zip。
 - wheel 构建也支持 `pip wheel`；exe 构建需要 `pip install ".[exe]"`（PyInstaller）。PyInstaller 必须在目标平台上运行，不能交叉编译。
-- 2027-01-02 时本机 `result/` 有 `jcevns-0.2.0-py3-none-any.whl`、`jcevns.exe`、`jcevns-0.2.0-windows-x64.zip`（Windows 本机构建）。
+- 2027-01-02 时本机 `result/` 有 `jcevns-0.3.0-py3-none-any.whl`、`jcevns.exe`、`jcevns-0.3.0-windows-x64.zip`（Windows 本机构建）。
 
 自动发布：
 
@@ -131,7 +132,7 @@ py scripts\build_exe.py
 - 工作流权限：`contents: write`、`actions: read`。Release 由 `gh release create` / `gh release upload --clobber` 创建或更新。
 - 版本号要同时修改 `pyproject.toml` 和 `src/jcevns/__init__.py`，并按需同步 README 中带版本号的例子。不要在成功发布后移动已有 tag；新版本用新 tag。
 - 正常发布流程：提交并推送 `main` → 创建 `vX.Y.Z` tag 并推送 → 等 Actions 全部成功 → 检查 Release 资产。
-- v0.1.0 发布历史中有多次失败运行（中文编码、Release job 缺 checkout），最终已在 v0.1.0 修复并成功；v0.1.1 更新了 LICENSE 版权；v0.1.2 增加了 mingw32-make / make / gmake 构建器支持；v0.2.0 增加了完整 MSVC 支持（vcvars64 环境、额外变量切换清理）与 NMake / JOM / MSYS Makefiles / Visual Studio 生成器、显式 `--generator` 和 build presets。
+- v0.1.0 发布历史中有多次失败运行（中文编码、Release job 缺 checkout），最终已在 v0.1.0 修复并成功；v0.1.1 更新了 LICENSE 版权；v0.1.2 增加了 mingw32-make / make / gmake 构建器支持；v0.2.0 增加了完整 MSVC 支持（vcvars64 环境、额外变量切换清理）与 NMake / JOM / MSYS Makefiles / Visual Studio 生成器、显式 `--generator` 和 build presets；v0.3.0 增加了 `global --clear` 持久环境清理命令。
 
 ## 8. 已知限制 / TODO
 
@@ -142,6 +143,7 @@ py scripts\build_exe.py
 - 同时生成 Debug/Release 的 configure preset 和 build preset；Visual Studio 的 `Debug`/`Release` 通过 build preset 的 `configuration` 区分。
 - Linux/macOS 的 `global` 只处理 bash/zsh 启动文件；fish、Linux/macOS 下 PowerShell 的 `global` 未实现。
 - 未自动设置 `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH`。
+- `global --clear` 只清理 Jcevns 自己写入的内容，不会恢复被 MSVC `global` 覆盖的用户原有 `INCLUDE` / `LIB` 等变量；只处理标准 bash/zsh 启动文件，非标准路径的启动文件需要手动移除受管区块。
 - Windows 上 Git Bash 等 MSYS 环境的 `use` 集成未作为支持目标（POSIX 脚本以 Linux/macOS 为准），仅 `use --ide` 生成 CMake 预设可用。
 - exe 没有 Windows 代码签名 / Apple 开发者签名与公证；macOS 首次运行可能需要在 Gatekeeper 中放行。Linux 可执行文件由 ubuntu-latest 构建，对老系统 glibc 有兼容性要求。
 - 独立 exe 不包含编译器、构建器（Ninja、mingw32-make 等）、Qt 或 kit 配置；新机器仍需自己安装工具链并 `jcevns add`。

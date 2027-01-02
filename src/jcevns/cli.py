@@ -191,8 +191,21 @@ def build_parser() -> tuple[JcevnsArgumentParser, dict[str, argparse.ArgumentPar
     p.set_defaults(func=cmd_use)
 
     # ---- global ------------------------------------------------------------
-    p = add_sub("global", "把某个 kit 写入用户级持久环境（新终端 / IDE 生效）")
-    p.add_argument("kit", metavar="KIT", help="已有的 kit 名称")
+    p = add_sub(
+        "global",
+        "把某个 kit 写入用户级持久环境（新终端 / IDE 生效），或用 --clear 清理",
+    )
+    p.add_argument(
+        "kit", nargs="?", metavar="KIT",
+        help="已有的 kit 名称；使用 --clear 时省略",
+    )
+    p.add_argument(
+        "--clear", action="store_true",
+        help=(
+            "清理 Jcevns 写入的用户级持久环境：JCEVNS_*、PATH 中的占位、"
+            "注入的 CMAKE_PREFIX_PATH、MSVC 额外变量，以及 global.sh 和启动文件受管区块"
+        ),
+    )
     p.set_defaults(func=cmd_global)
 
     # ---- init --------------------------------------------------------------

@@ -26,7 +26,7 @@ from .environment import (
     render_powershell_activation,
 )
 from .errors import JcevnsError
-from .global_env import apply_global
+from .global_env import apply_global, clear_global
 from .languages import require_implemented_language
 from .models import Kit
 from .paths import validate_kit_name
@@ -259,6 +259,37 @@ def cmd_use(args) -> int:
 
 
 def cmd_global(args) -> int:
+    if args.clear:
+        if args.kit:
+            raise JcevnsError("使用 --clear 时不要再指定 kit 名称")
+        result = clear_global()
+        if not result.changed:
+            print("没有发现 Jcevns 写入的持久环境，无需清理。")
+            return 0
+        if result.platform == "windows":
+            print("已清理 Jcevns 写入的用户环境变量。")
+            if result.removed_variables:
+                print("已删除：" + "、".join(result.removed_variables))
+            if result.path_cleaned:
+                print("已从用户 PATH 移除 %JCEVNS_PATH%。")
+            if result.cmake_prefix_cleaned:
+                print("已清理 CMAKE_PREFIX_PATH 中由 Jcevns 注入的目录。")
+            print("新开的终端和 IDE 才会生效；已经打开的终端需要重新打开。")
+        else:
+            print("已清理 Jcevns 写入的全局环境。")
+            if result.script_removed:
+                print(f"已删除全局环境文件：{result.script_path}")
+            if result.startup_files:
+                print("已从 shell 启动文件移除受管区块：")
+                for startup_file in result.startup_files:
+                    print(f"  {startup_file}")
+            print("新开终端后生效；当前终端需要重新打开。")
+        print("配置里的 kit 未改动。")
+        return 0
+    if not args.kit:
+        raise JcevnsError(
+            "缺少 kit 名称：jcevns global <kit>；或使用 jcevns global --clear 清理"
+        )
     store = ConfigStore()
     kit = _require_kit(store.load(), args.kit)
     kit_env = build_kit_environment(kit)

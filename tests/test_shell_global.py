@@ -26,8 +26,13 @@ from jcevns.errors import JcevnsError
 from jcevns.global_env import (
     apply_windows_global,
     apply_posix_global,
+    clear_posix_global,
+    clear_windows_global,
+    make_managed_block,
     plan_windows_global,
+    plan_windows_global_cleanup,
     posix_rc_path,
+    remove_managed_block,
     update_managed_block,
 )
 from jcevns.presets import PRESETS_FILENAME
@@ -289,6 +294,44 @@ class PosixGlobalFileTests(unittest.TestCase):
         self.assertEqual(result.startup_file, self.home / ".bashrc")
         self.assertTrue(result.startup_file.is_file())
 
+    def test_remove_managed_block_only_removes_block(self) -> None:
+        original = "export A=1\n"
+        block = make_managed_block(Path("/tmp/jcevns/global.sh"))
+        combined = update_managed_block(original, block)
+        self.assertEqual(remove_managed_block(combined), (original, True))
+        self.assertEqual(remove_managed_block(original), (original, False))
+        with self.assertRaisesRegex(JcevnsError, "标记不完整"):
+            remove_managed_block("# >>> JCEVNS >>>\nbroken")
+
+    def test_clear_posix_global_removes_script_and_blocks_but_keeps_content(self) -> None:
+        env = synthetic_posix_env("kit-a", "/opt/kit-a", "/opt/qt-a")
+        zshrc = self.home / ".zshrc"
+        zshrc.write_text("export EXISTING=1\n", encoding="utf-8")
+        bashrc = self.home / ".bashrc"
+        bashrc.write_text("export USER_BASH=1\n", encoding="utf-8")
+        with isolated_env(self.config_dir):
+            apply_posix_global(
+                env, home=self.home, shell_name="zsh", platform_name="darwin"
+            )
+            # 在另一个启动文件里也放一份受管区块，确保清理不只看当前 $SHELL。
+            block = make_managed_block(self.config_dir / "global.sh")
+            bashrc.write_text(
+                update_managed_block(bashrc.read_text(encoding="utf-8"), block),
+                encoding="utf-8",
+            )
+            result = clear_posix_global(home=self.home)
+            self.assertTrue(result.changed)
+            self.assertTrue(result.script_removed)
+            self.assertEqual(set(result.startup_files), {zshrc, bashrc})
+            self.assertFalse((self.config_dir / "global.sh").exists())
+            self.assertEqual(zshrc.read_text(encoding="utf-8"), "export EXISTING=1\n")
+            self.assertEqual(bashrc.read_text(encoding="utf-8"), "export USER_BASH=1\n")
+
+            again = clear_posix_global(home=self.home)
+            self.assertFalse(again.changed)
+            self.assertFalse(again.script_removed)
+            self.assertEqual(again.startup_files, ())
+
 
 def synthetic_windows_env(
     path_entries: tuple[str, ...],
@@ -411,6 +454,54 @@ class WindowsGlobalPlanTests(unittest.TestCase):
         self.assertIn("LIB", deletes2)
         self.assertEqual(writes2["JCEVNS_EXTRA_ENV"], ("", 1))
 
+    def test_cleanup_plan_removes_managed_entries_only(self) -> None:
+        values = {
+            "Path": ("%JCEVNS_PATH%;C:\\Base;%jcevns_path%;C:\\Tools", 2),
+            "CMAKE_PREFIX_PATH": ("C:\\OldQt;C:\\UserPrefix", 1),
+            "JCEVNS_CMAKE_PREFIX_PATH": ("C:\\OldQt", 1),
+            "JCEVNS_EXTRA_ENV": ("INCLUDE;LIB;GONE;Path", 1),
+            "JCEVNS_KIT": ("old-kit", 1),
+            "JCEVNS_PATH": ("C:\\Old\\bin", 1),
+            "INCLUDE": ("C:\\Inc", 1),
+            "LIB": ("C:\\Lib", 2),
+            "GONE": ("gone", 1),
+            "USER_ONLY": ("keep", 1),
+        }
+        writes, deletes = plan_windows_global_cleanup(values)
+        self.assertEqual(writes["Path"], ("C:\\Base;C:\\Tools", 2))
+        self.assertEqual(writes["CMAKE_PREFIX_PATH"], ("C:\\UserPrefix", 1))
+        self.assertEqual(
+            deletes,
+            {
+                "JCEVNS_KIT",
+                "JCEVNS_PATH",
+                "JCEVNS_CMAKE_PREFIX_PATH",
+                "JCEVNS_EXTRA_ENV",
+                "INCLUDE",
+                "LIB",
+                "GONE",
+            },
+        )
+        self.assertNotIn("USER_ONLY", deletes)
+        self.assertNotIn("Path", deletes)
+
+    def test_cleanup_plan_deletes_empty_cmake_prefix_and_leaves_missing_path(self) -> None:
+        values = {
+            "Path": ("C:\\Base", 2),
+            "CMAKE_PREFIX_PATH": ("C:\\OldQt", 1),
+            "JCEVNS_CMAKE_PREFIX_PATH": ("C:\\OldQt", 1),
+            "JCEVNS_KIT": ("old-kit", 1),
+        }
+        writes, deletes = plan_windows_global_cleanup(values)
+        self.assertEqual(writes, {})
+        self.assertEqual(deletes, {"CMAKE_PREFIX_PATH", "JCEVNS_KIT", "JCEVNS_CMAKE_PREFIX_PATH"})
+
+    def test_cleanup_plan_nothing_to_do(self) -> None:
+        self.assertEqual(
+            plan_windows_global_cleanup({"USER_ONLY": ("x", 1)}),
+            ({}, set()),
+        )
+
 
 class _FakeWinreg:
     """只实现 apply_windows_global 用到的最小 winreg 接口。"""
@@ -503,6 +594,54 @@ class WindowsGlobalApplyTests(unittest.TestCase):
             apply_windows_global(env)
         self.assertNotIn("CMAKE_PREFIX_PATH", fake.store)
         self.assertEqual(fake.store["JCEVNS_CMAKE_PREFIX_PATH"], ("", 1))
+
+    def test_clear_removes_managed_registry_values_and_keeps_user_values(self) -> None:
+        fake = _FakeWinreg(
+            {
+                "Path": ("%JCEVNS_PATH%;C:\\Base", 2),
+                "CMAKE_PREFIX_PATH": ("D:\\NewQt;C:\\UserPrefix", 1),
+                "JCEVNS_CMAKE_PREFIX_PATH": ("D:\\NewQt", 1),
+                "JCEVNS_KIT": ("kit", 1),
+                "JCEVNS_PATH": ("C:\\New\\bin", 1),
+                "JCEVNS_EXTRA_ENV": ("INCLUDE;LIB", 1),
+                "INCLUDE": ("C:\\NewInc", 1),
+                "LIB": ("C:\\NewLib", 1),
+                "USER_ONLY": ("keep", 1),
+            }
+        )
+        with mock.patch.dict(sys.modules, {"winreg": fake}), mock.patch(
+            "jcevns.global_env._broadcast_environment_change"
+        ) as broadcast:
+            result = clear_windows_global()
+
+        self.assertTrue(result.changed)
+        self.assertEqual(result.platform, "windows")
+        self.assertIn("JCEVNS_KIT", result.removed_variables)
+        self.assertIn("INCLUDE", result.removed_variables)
+        self.assertIn("LIB", result.removed_variables)
+        self.assertTrue(result.path_cleaned)
+        self.assertTrue(result.cmake_prefix_cleaned)
+        self.assertEqual(fake.store["Path"], ("C:\\Base", 2))
+        self.assertEqual(fake.store["CMAKE_PREFIX_PATH"], ("C:\\UserPrefix", 1))
+        for name in (
+            "JCEVNS_KIT",
+            "JCEVNS_PATH",
+            "JCEVNS_EXTRA_ENV",
+            "JCEVNS_CMAKE_PREFIX_PATH",
+            "INCLUDE",
+            "LIB",
+        ):
+            self.assertNotIn(name, fake.store)
+        self.assertEqual(fake.store["USER_ONLY"], ("keep", 1))
+        broadcast.assert_called_once()
+
+        # 再清一次应该无事可做，也不广播。
+        with mock.patch.dict(sys.modules, {"winreg": fake}), mock.patch(
+            "jcevns.global_env._broadcast_environment_change"
+        ) as broadcast2:
+            again = clear_windows_global()
+        self.assertFalse(again.changed)
+        broadcast2.assert_not_called()
 
 
 class PowerShellHookIntegrationTests(unittest.TestCase):

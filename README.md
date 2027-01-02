@@ -21,11 +21,11 @@ JCEvns 是纯 Python 项目，没有第三方运行依赖，不需要编译 C/C+
 在 Releases 页面下载 `jcevns-<版本>-py3-none-any.whl`，然后在下载目录执行：
 
 ```powershell
-py -m pip install --no-index "jcevns-0.2.0-py3-none-any.whl"
+py -m pip install --no-index "jcevns-0.3.0-py3-none-any.whl"
 ```
 
 ```sh
-python3 -m pip install --no-index jcevns-0.2.0-py3-none-any.whl
+python3 -m pip install --no-index jcevns-0.3.0-py3-none-any.whl
 ```
 
 `--no-index` 表示不访问网络索引；wheel 没有依赖，所以可以在离线环境安装。安装后如果 Python 的 `Scripts`（Windows）或 `bin` 目录在 PATH 里，可以直接写 `jcevns ...`；否则用 `py -m jcevns ...` 或 `python3 -m jcevns ...`。
@@ -101,6 +101,7 @@ jcevns run myCEnv -- g++ --version
 | `jcevns clear KIT...` / `jcevns clear --all` | 清空 kit 的所有字段，但保留名字 |
 | `jcevns use KIT [--ide]` | 在当前终端加载 kit；`--ide` 生成 CMake 预设 |
 | `jcevns global KIT` | 把 kit 写成新的终端 / IDE 默认环境 |
+| `jcevns global --clear` | 清理 Jcevns 写入的用户级持久环境（保留 kit 配置） |
 | `jcevns init SHELL` | 输出 shell 集成脚本（辅助命令） |
 | `jcevns shell KIT` | 打开一个已加载 kit 的新终端（辅助命令） |
 | `jcevns run KIT -- 命令...` | 临时用 kit 的环境运行一条命令（辅助命令） |
@@ -196,6 +197,17 @@ jcevns global KIT
 ```
 
 `global` 把 kit 写入用户级持久配置，给**新开的终端和 IDE**使用；当前终端不会自动刷新，可以用 `jcevns use KIT` 立即切换。
+
+用 `jcevns global --clear` 可以撤回 Jcevns 写入的持久环境（kit 配置保留，重复执行安全）：
+
+```text
+jcevns global --clear
+```
+
+- Windows：删除受管的 `JCEVNS_*` 变量；按 `JCEVNS_EXTRA_ENV` 删除 MSVC 额外变量；从用户 `Path` 去掉 `%JCEVNS_PATH%`；从 `CMAKE_PREFIX_PATH` 去掉 Jcevns 注入的目录，用户原有条目保留，清空后删除该变量。
+- Linux/macOS：删除配置目录下的 `global.sh`，并从 `.bashrc`、`.bash_profile`、`.bash_login`、`.profile`、`.zshrc` 中移除受管区块，用户自己的内容保留。
+- 只清理用户级持久环境，不删除 kit 配置；已经打开的终端 / IDE 需要重新打开才会刷新。
+- 注意：之前被 MSVC `global` 覆盖的用户原有 `INCLUDE` / `LIB` 不会自动恢复（`--clear` 只会删除受管变量）。
 
 **Windows**
 
@@ -307,22 +319,22 @@ eval "$('/opt/jcevns/jcevns' init zsh)"
 
 ### 发布一个新版本
 
-1. 把 `pyproject.toml` 里的 `[project].version` 改成新版本，例如 `0.2.0`，提交并推送到 `main`；
+1. 把 `pyproject.toml` 里的 `[project].version` 改成新版本，例如 `0.3.0`，提交并推送到 `main`；
 2. 打 tag 并推送：
 
 ```powershell
-git tag v0.2.0
-git push origin v0.2.0
+git tag v0.3.0
+git push origin v0.3.0
 ```
 
 tag 推送后 GitHub Actions 自动构建并发布。Release 中预期包含：
 
 ```text
-jcevns-0.2.0-py3-none-any.whl
-jcevns-0.2.0-windows-x64.zip
-jcevns-0.2.0-linux-x64.tar.gz
-jcevns-0.2.0-macos-arm64.tar.gz
-jcevns-0.2.0-macos-x64.tar.gz      # 可选 Intel Mac，构建成功时才有
+jcevns-0.3.0-py3-none-any.whl
+jcevns-0.3.0-windows-x64.zip
+jcevns-0.3.0-linux-x64.tar.gz
+jcevns-0.3.0-macos-arm64.tar.gz
+jcevns-0.3.0-macos-x64.tar.gz      # 可选 Intel Mac，构建成功时才有
 ```
 
 ### 下载独立可执行文件后怎么用
@@ -434,11 +446,12 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 - PATH、`CMAKE_PREFIX_PATH` 和 MSVC 额外变量的切换清理（切回普通 kit 时取消 INCLUDE/LIB）；
 - `CMakeUserPresets.json` 的生成、合并、版本校验与不覆盖其它预设；生成器映射与 `--generator` 覆盖；NMake/JOM/Visual Studio 的 configure + build presets；
 - Windows `global` 的注册表写入计划，以及写入 / 删除流程（用假 winreg 模拟，不触碰真实用户环境）；MSVC 额外变量的写入与清理；
+- `global --clear` 的清理计划与假注册表应用（只删受管变量、保留用户条目、幂等）、POSIX 启动文件受管区块移除与 `global.sh` 删除、CLI 参数校验；
 - Linux/macOS 启动文件受管区块与 `global.sh` 的 PATH 切换（用 bash 实跑）；
 - 本机 Windows PowerShell 5.1 的 `jcevns use` 集成（实际启动 PowerShell 验证变量已进入当前会话）。
 - 冻结 exe 模式下 `init powershell` / `init bash` 直接调用 exe 而不是 `python -m jcevns`。
 
-当前自动化测试共 79 项（在本机 Python 3.15 + Windows PowerShell 5.1 + Git Bash 下全部通过）。
+当前自动化测试共 89 项（在本机 Python 3.15 + Windows PowerShell 5.1 + Git Bash 下全部通过）。
 
 额外手工验证：在本机用 PyInstaller 6.22.3 打了 Windows x64 exe，独立 exe 的 `init powershell`、`use`、`run ... -- g++ --version` 都成功。Linux / macOS 的 exe 由 GitHub Actions 在各自 runner 上构建。
 
@@ -448,6 +461,7 @@ MSVC 真实工具链验证（本机 VS 2026 Community + CMake 4.3.1 + Qt 6.12.0�
 - PowerShell 中 `use` 加载 MSVC kit 后 `INCLUDE`/`LIB`/`cl` 可用，切到 MinGW kit 时 `INCLUDE`/`LIB` 被清除，再切回 MSVC 时恢复；
 - 用 NMake、JOM、Visual Studio 生成器（MSBuild 自动推断）和显式 `--generator "Visual Studio 18 2026"` 生成预设，并用 `cmake --preset` + `cmake --build --preset` 配置、构建、运行成功；
 - MSYS Makefiles 本机没有安装 MSYS make，只做了路径映射单元测试，未做真实构建。
+- `global --clear`：本机用假 winreg 跑完整 CLI 链路，验证只删除受管变量、保留用户 `Path` / `CMAKE_PREFIX_PATH` 条目、重复执行幂等；真实用户环境当前没有 Jcevns 写入的变量，未在真实注册表上执行清理。
 
 ## 已知限制 / TODO
 
@@ -463,6 +477,7 @@ MSVC 真实工具链验证（本机 VS 2026 Community + CMake 4.3.1 + Qt 6.12.0�
 - Windows 上推荐使用 PowerShell 或 cmd；Git Bash 等 MSYS 环境下的 `use` 集成没有作为第一版目标，跨平台 POSIX shell 支持以 Linux/macOS 为准。
 - 独立可执行文件目前没有 Windows 代码签名 / Apple 开发者签名与公证，首次运行可能被 SmartScreen 或 Gatekeeper 提示；Linux 可执行文件的 glibc 兼容性取决于 GitHub 的 `ubuntu-latest` 构建环境。
 - 独立 exe 不包含任何编译器、Qt 或 kit 配置；每台新机器仍要安装自己的工具链并运行 `jcevns add`。
+- `global --clear` 只撤回 Jcevns 自己写入的内容；被 MSVC `global` 覆盖过的用户原有 `INCLUDE` / `LIB` 等变量不会自动恢复。
 - qmake：用户已明确决定不做 qmake 支持（不解析 `.pro` 文件、不把 qmake 当构建器）；qmake 项目仍可用 `jcevns use` / `run` 切换编译器与 Qt 环境，但 `--ide` 只生成 CMake 预设。
 
 ## 开发交接

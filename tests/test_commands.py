@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from _support import (
     add_kit_args,
@@ -17,6 +18,7 @@ from _support import (
 )
 
 from jcevns.config import ConfigStore
+from jcevns.global_env import GlobalCleanupResult
 from jcevns.presets import PRESETS_FILENAME
 
 
@@ -425,6 +427,9 @@ class HelpAndArgparseTests(CommandTestBase):
         code, out, _ = run_cli(["help", "set"])
         self.assertEqual(code, 0)
         self.assertIn("--new-name", out)
+        code, out, _ = run_cli(["help", "global"])
+        self.assertEqual(code, 0)
+        self.assertIn("--clear", out)
         code, _, err = run_cli(["help", "nope"])
         self.assertEqual(code, 1)
         self.assertIn("未知命令：nope", err)
@@ -440,6 +445,57 @@ class HelpAndArgparseTests(CommandTestBase):
         code, out, _ = run_cli([])
         self.assertEqual(code, 0)
         self.assertIn("usage: jcevns", out)
+
+
+class GlobalClearCommandTests(CommandTestBase):
+    def test_clear_prints_windows_cleanup_summary(self) -> None:
+        result = GlobalCleanupResult(
+            platform="windows",
+            removed_variables=("INCLUDE", "JCEVNS_KIT"),
+            path_cleaned=True,
+            cmake_prefix_cleaned=True,
+        )
+        with mock.patch("jcevns.commands.clear_global", return_value=result) as clear:
+            code, out, err = run_cli(["global", "--clear"])
+        self.assertEqual(code, 0, err)
+        clear.assert_called_once_with()
+        self.assertIn("已清理 Jcevns 写入的用户环境变量", out)
+        self.assertIn("INCLUDE", out)
+        self.assertIn("JCEVNS_KIT", out)
+        self.assertIn("%JCEVNS_PATH%", out)
+        self.assertIn("CMAKE_PREFIX_PATH", out)
+        self.assertIn("kit 未改动", out)
+
+    def test_clear_prints_posix_cleanup_summary(self) -> None:
+        result = GlobalCleanupResult(
+            platform="posix",
+            script_path=Path("/tmp/config/global.sh"),
+            script_removed=True,
+            startup_files=(Path("/tmp/home/.zshrc"),),
+        )
+        with mock.patch("jcevns.commands.clear_global", return_value=result):
+            code, out, err = run_cli(["global", "--clear"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("已清理 Jcevns 写入的全局环境", out)
+        self.assertIn(str(Path("/tmp/config/global.sh")), out)
+        self.assertIn(str(Path("/tmp/home/.zshrc")), out)
+        self.assertIn("kit 未改动", out)
+
+    def test_clear_when_nothing_to_clean(self) -> None:
+        result = GlobalCleanupResult(platform="windows")
+        with mock.patch("jcevns.commands.clear_global", return_value=result):
+            code, out, err = run_cli(["global", "--clear"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("没有发现 Jcevns 写入的持久环境", out)
+
+    def test_global_clear_rejects_kit_and_requires_argument(self) -> None:
+        code, _, err = run_cli(["global", "kit", "--clear"])
+        self.assertEqual(code, 1)
+        self.assertIn("不要再指定 kit", err)
+        code, _, err = run_cli(["global"])
+        self.assertEqual(code, 1)
+        self.assertIn("缺少 kit 名称", err)
+        self.assertIn("--clear", err)
 
 
 if __name__ == "__main__":
