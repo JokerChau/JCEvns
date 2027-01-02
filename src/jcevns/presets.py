@@ -25,9 +25,13 @@ PRESETS_VERSION = 3
 PRESETS_FILENAME = "CMakeUserPresets.json"
 
 
-def preset_names(kit_name: str) -> dict[str, str]:
-    """返回该 kit 管理的两个预设名。"""
-    base = f"jcevns-{kit_name}"
+def preset_names(language_code: str, kit_name: str) -> dict[str, str]:
+    """返回该 kit 管理的两个预设名。
+
+    预设名带语言 code：不同语言可以有同名 kit，放在同一个项目里时
+    它们的预设不能互相覆盖。
+    """
+    base = f"jcevns-{language_code}-{kit_name}"
     return {
         "debug": f"{base}-debug",
         "release": f"{base}-release",
@@ -40,8 +44,9 @@ def _generator_plan(
     constructor: Path,
 ) -> tuple[str, dict[str, str], dict[str, str], bool]:
     """解析生成器、公共 cache 变量、MSVC 额外环境和是否多配置。"""
-    if kit.generator:
-        generator = validate_generator(kit.generator)
+    generator_field = kit.fields.get("generator", "")
+    if generator_field:
+        generator = validate_generator(generator_field)
     else:
         generator = cmake_generator_for_builder(constructor)
         if generator is None:
@@ -92,8 +97,9 @@ def _generator_plan(
             cache_common["CMAKE_CXX_COMPILER"] = str(cxx_compiler)
         if not c_compiler and not cxx_compiler:
             raise JcevnsError("没有找到可写入 CMake 预设的 C / C++ 编译器")
-    if kit.libraries:
-        cache_common["CMAKE_PREFIX_PATH"] = ";".join(kit.libraries)
+    libraries = kit.fields.get("libraries", [])
+    if libraries:
+        cache_common["CMAKE_PREFIX_PATH"] = ";".join(libraries)
 
     environment: dict[str, str] = {}
     if compiler.kind == "msvc" and not is_visual_studio:
@@ -118,7 +124,7 @@ def build_configure_presets(
     generator, cache_common, environment, is_visual_studio = _generator_plan(
         kit, compiler, constructor
     )
-    names = preset_names(kit.name)
+    names = preset_names(kit.language, kit.name)
     presets: list[dict[str, Any]] = []
     for build_type, key in (("Debug", "debug"), ("Release", "release")):
         cache_variables = dict(cache_common)
@@ -198,7 +204,7 @@ def merge_configure_presets(
 ) -> dict[str, Any]:
     """把新的 configure/build 预设合并进已有的 CMakeUserPresets 数据。
 
-    只覆盖同名（jcevns-<kit>-...）的预设，保留其它用户的预设。
+    只覆盖同名（jcevns-<lang>-<kit>-...）的预设，保留其它用户的预设。
     """
     if existing is None:
         merged: dict[str, Any] = {
@@ -237,18 +243,20 @@ def write_cmake_user_presets(project_dir: Path, kit: Kit) -> Path:
     """在当前项目目录生成 / 合并 CMakeUserPresets.json，返回文件路径。"""
     if kit.is_empty():
         raise JcevnsError(f"kit “{kit.name}” 已被清空，请先用 jcevns set 补全")
-    if not kit.compiler:
+    compiler_value = kit.fields.get("compiler", "")
+    constructor_value = kit.fields.get("constructor", "")
+    if not compiler_value:
         raise JcevnsError(f"kit “{kit.name}” 缺少编译器，请先用 jcevns set 补全")
-    if not kit.constructor:
+    if not constructor_value:
         raise JcevnsError(f"kit “{kit.name}” 缺少构建器，请先用 jcevns set 补全")
     language = get_language(kit.language)
     if language is None:
         raise JcevnsError(f"kit “{kit.name}” 使用了无法识别的语言：{kit.language}")
     if not language.implemented:
-        raise JcevnsError("仍在开发中")
+        raise JcevnsError(f"无法识别该语言：{kit.language}")
 
-    compiler = resolve_compiler(kit.compiler)
-    constructor = resolve_constructor(kit.constructor)
+    compiler = resolve_compiler(compiler_value)
+    constructor = resolve_constructor(constructor_value)
     new_presets = build_configure_presets(kit, compiler, constructor)
     new_build_presets = build_build_presets(
         kit, compiler, constructor, new_presets

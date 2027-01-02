@@ -14,20 +14,6 @@ from jcevns.cli import main
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = PROJECT_ROOT / "src"
 
-JCEVNS_ENV_KEYS = (
-    "JCEVNS_CONFIG_DIR",
-    "JCEVNS_SHELL_EVAL",
-    "JCEVNS_KIT",
-    "JCEVNS_LANGUAGE",
-    "JCEVNS_HOME",
-    "JCEVNS_COMPILER",
-    "JCEVNS_CONSTRUCTOR",
-    "JCEVNS_LIBRARIES",
-    "JCEVNS_PATH",
-    "JCEVNS_CMAKE_PREFIX_PATH",
-)
-
-
 def make_executable(path: Path, text: str = "fake") -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
@@ -80,11 +66,16 @@ def make_library(base: Path, name: str) -> Path:
 
 @contextlib.contextmanager
 def isolated_env(config_dir: Path, **extra: str | None):
-    """隔离 JCEVNS_* 变量并指定配置目录，退出时完整还原。"""
-    old = {key: os.environ.get(key) for key in JCEVNS_ENV_KEYS}
+    """隔离所有 JCEVNS_* 变量并指定配置目录，退出时完整还原。"""
+    old = {
+        key: value
+        for key, value in os.environ.items()
+        if key.upper().startswith("JCEVNS_")
+    }
     try:
-        for key in JCEVNS_ENV_KEYS:
-            os.environ.pop(key, None)
+        for key in list(os.environ):
+            if key.upper().startswith("JCEVNS_"):
+                os.environ.pop(key, None)
         os.environ["JCEVNS_CONFIG_DIR"] = str(config_dir)
         for key, value in extra.items():
             if value is None:
@@ -93,11 +84,11 @@ def isolated_env(config_dir: Path, **extra: str | None):
                 os.environ[key] = value
         yield
     finally:
-        for key, value in old.items():
-            if value is None:
+        for key in list(os.environ):
+            if key.upper().startswith("JCEVNS_"):
                 os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
+        for key, value in old.items():
+            os.environ[key] = value
 
 
 def run_cli(args: list[str]) -> tuple[int, str, str]:
@@ -109,13 +100,12 @@ def run_cli(args: list[str]) -> tuple[int, str, str]:
     return code, out.getvalue(), err.getvalue()
 
 
-def add_kit_args(toolchain: Toolchain, name: str = "kit", language: str = "C") -> list[str]:
+def add_kit_args(toolchain: Toolchain, name: str = "kit", language: str = "Cpp") -> list[str]:
     return [
         "add",
-        "--language", language,
+        language,
         "--kitname", name,
         "--compiler", str(toolchain.root),
         "--constructor", str(toolchain.ninja),
         "--library", str(toolchain.qt),
     ]
-

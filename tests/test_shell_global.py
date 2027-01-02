@@ -21,7 +21,11 @@ from _support import (
     run_cli,
 )
 
-from jcevns.environment import KitEnvironment, render_posix_global_script
+from jcevns.environment import (
+    KitEnvironment,
+    TrackedList,
+    render_posix_global_script,
+)
 from jcevns.errors import JcevnsError
 from jcevns.global_env import (
     apply_windows_global,
@@ -56,27 +60,53 @@ def find_bash() -> str | None:
     return None
 
 
-def synthetic_posix_env(name: str, base: str, lib: str) -> KitEnvironment:
+def synthetic_posix_env(
+    name: str,
+    base: str,
+    lib: str,
+    language: str = "cpp",
+) -> KitEnvironment:
     """构造纯 POSIX 路径的环境，避免在 Windows 上测试时混入盘符和分号。"""
+    prefix = language.upper()
     path_entries = (
         f"{base}/compiler/bin",
         f"{base}/ninja",
         f"{lib}/bin",
     )
+    managed = tuple(
+        f"JCEVNS_{prefix}_{suffix}"
+        for suffix in (
+            "KIT",
+            "HOME",
+            "COMPILER",
+            "CONSTRUCTOR",
+            "LIBRARIES",
+            "PATH",
+            "CMAKE_PREFIX_PATH",
+            "EXTRA_ENV",
+        )
+    )
     variables = {
-        "JCEVNS_KIT": name,
-        "JCEVNS_LANGUAGE": "cpp",
-        "JCEVNS_HOME": f"{base}/compiler",
-        "JCEVNS_COMPILER": f"{base}/compiler/bin/g++",
-        "JCEVNS_CONSTRUCTOR": f"{base}/ninja/ninja",
-        "JCEVNS_LIBRARIES": lib,
-        "JCEVNS_PATH": ":".join(path_entries),
-        "JCEVNS_CMAKE_PREFIX_PATH": lib,
+        managed[0]: name,
+        managed[1]: f"{base}/compiler",
+        managed[2]: f"{base}/compiler/bin/g++",
+        managed[3]: f"{base}/ninja/ninja",
+        managed[4]: lib,
+        managed[5]: ":".join(path_entries),
+        managed[6]: lib,
+        managed[7]: "",
     }
     return KitEnvironment(
+        language=language,
         variables=variables,
         path_entries=path_entries,
-        cmake_prefix_entries=(lib,),
+        path_variable=managed[5],
+        extra_variables={},
+        extra_env_variable=managed[7],
+        tracked_lists=(
+            TrackedList("CMAKE_PREFIX_PATH", managed[6], (lib,)),
+        ),
+        managed_variables=managed,
     )
 
 
@@ -180,13 +210,13 @@ class ShellScriptTests(unittest.TestCase):
                 ". ./global-a.sh",
                 "printf 'A_PATH=%s\\n' \"$PATH\"",
                 "printf 'A_PREFIX=%s\\n' \"$CMAKE_PREFIX_PATH\"",
-                "printf 'A_KIT=%s\\n' \"$JCEVNS_KIT\"",
+                "printf 'A_KIT=%s\\n' \"$JCEVNS_CPP_KIT\"",
                 "printf 'A_HAS_FILTER=%s\\n' \"$(type __jcevns_filter >/dev/null 2>&1 && echo yes || echo no)\"",
                 ". ./global-b.sh",
                 "printf 'B_PATH=%s\\n' \"$PATH\"",
                 "printf 'B_PREFIX=%s\\n' \"$CMAKE_PREFIX_PATH\"",
-                "printf 'B_KIT=%s\\n' \"$JCEVNS_KIT\"",
-                "printf 'B_LIBRARIES=%s\\n' \"$JCEVNS_LIBRARIES\"",
+                "printf 'B_KIT=%s\\n' \"$JCEVNS_CPP_KIT\"",
+                "printf 'B_LIBRARIES=%s\\n' \"$JCEVNS_CPP_LIBRARIES\"",
             ]
         )
         env = {
@@ -222,6 +252,85 @@ class ShellScriptTests(unittest.TestCase):
         self.assertNotIn("/opt/kit-a", values["B_PATH"])
         self.assertNotIn("/opt/qt-a", values["B_PREFIX"])
 
+    def test_posix_global_scripts_for_c_and_cpp_coexist(self) -> None:
+        bash = find_bash()
+        if not bash:
+            self.skipTest("没有找到 bash")
+        cpp_a = synthetic_posix_env("cpp-a", "/opt/cpp-a", "/opt/qt-cpp-a")
+        cpp_b = synthetic_posix_env("cpp-b", "/opt/cpp-b", "/opt/qt-cpp-b")
+        c_env = synthetic_posix_env(
+            "c-kit", "/opt/c", "/opt/qt-c", language="c"
+        )
+        for filename, env in (
+            ("cpp-a.sh", cpp_a),
+            ("cpp-b.sh", cpp_b),
+            ("c.sh", c_env),
+        ):
+            (self.tmp / filename).write_text(
+                render_posix_global_script(env), encoding="utf-8"
+            )
+        script = "\n".join(
+            [
+                "set -eu",
+                "PATH='/usr/bin:/bin'",
+                "export PATH",
+                "CMAKE_PREFIX_PATH='/user/prefix'",
+                "export CMAKE_PREFIX_PATH",
+                ". ./cpp-a.sh",
+                ". ./c.sh",
+                "printf 'C_PATH=%s\\n' \"$PATH\"",
+                "printf 'C_PREFIX=%s\\n' \"$CMAKE_PREFIX_PATH\"",
+                "printf 'C_CPP_KIT=%s\\n' \"$JCEVNS_CPP_KIT\"",
+                "printf 'C_C_KIT=%s\\n' \"$JCEVNS_C_KIT\"",
+                ". ./cpp-b.sh",
+                "printf 'D_PATH=%s\\n' \"$PATH\"",
+                "printf 'D_PREFIX=%s\\n' \"$CMAKE_PREFIX_PATH\"",
+                "printf 'D_CPP_KIT=%s\\n' \"$JCEVNS_CPP_KIT\"",
+                "printf 'D_C_KIT=%s\\n' \"$JCEVNS_C_KIT\"",
+            ]
+        )
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.upper().startswith("JCEVNS_")
+            and key.upper() != "CMAKE_PREFIX_PATH"
+        }
+        result = subprocess.run(
+            [bash, "--noprofile", "--norc", "-c", script],
+            cwd=self.tmp,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + "\n" + result.stdout)
+        values = {}
+        for line in result.stdout.splitlines():
+            if "=" in line:
+                key, _, value = line.partition("=")
+                values[key] = value
+        cpp_a_path = "/opt/cpp-a/compiler/bin:/opt/cpp-a/ninja:/opt/qt-cpp-a/bin"
+        c_path = "/opt/c/compiler/bin:/opt/c/ninja:/opt/qt-c/bin"
+        cpp_b_path = "/opt/cpp-b/compiler/bin:/opt/cpp-b/ninja:/opt/qt-cpp-b/bin"
+        self.assertEqual(
+            values["C_PATH"], f"{c_path}:{cpp_a_path}:/usr/bin:/bin"
+        )
+        self.assertEqual(
+            values["C_PREFIX"], "/opt/qt-c:/opt/qt-cpp-a:/user/prefix"
+        )
+        self.assertEqual(values["C_CPP_KIT"], "cpp-a")
+        self.assertEqual(values["C_C_KIT"], "c-kit")
+        self.assertEqual(
+            values["D_PATH"], f"{cpp_b_path}:{c_path}:/usr/bin:/bin"
+        )
+        self.assertEqual(
+            values["D_PREFIX"], "/opt/qt-cpp-b:/opt/qt-c:/user/prefix"
+        )
+        self.assertEqual(values["D_CPP_KIT"], "cpp-b")
+        self.assertEqual(values["D_C_KIT"], "c-kit")
+
 
 class PosixGlobalFileTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -243,18 +352,18 @@ class PosixGlobalFileTests(unittest.TestCase):
 
     def test_update_managed_block_is_idempotent(self) -> None:
         original = "export FOO=bar\n"
-        block_a = "# >>> JCEVNS >>>\n# A\n# <<< JCEVNS <<<"
-        block_b = "# >>> JCEVNS >>>\n# B\n# <<< JCEVNS <<<"
-        once = update_managed_block(original, block_a)
+        block_a = "# >>> JCEVNS CPP >>>\n# A\n# <<< JCEVNS CPP <<<"
+        block_b = "# >>> JCEVNS CPP >>>\n# B\n# <<< JCEVNS CPP <<<"
+        once = update_managed_block(original, block_a, "CPP")
         self.assertTrue(once.startswith("export FOO=bar\n"))
-        self.assertEqual(once.count("# >>> JCEVNS >>>"), 1)
-        twice = update_managed_block(once, block_b)
+        self.assertEqual(once.count("# >>> JCEVNS CPP >>>"), 1)
+        twice = update_managed_block(once, block_b, "CPP")
         self.assertNotIn("# A", twice)
         self.assertIn("# B", twice)
-        self.assertEqual(twice.count("# >>> JCEVNS >>>"), 1)
+        self.assertEqual(twice.count("# >>> JCEVNS CPP >>>"), 1)
         self.assertTrue(twice.startswith("export FOO=bar\n"))
         with self.assertRaisesRegex(JcevnsError, "标记不完整"):
-            update_managed_block("# >>> JCEVNS >>>\nbroken", block_a)
+            update_managed_block("# >>> JCEVNS CPP >>>\nbroken", block_a, "CPP")
 
     def test_apply_posix_global_writes_script_and_rc(self) -> None:
         env = synthetic_posix_env("kit-a", "/opt/kit-a", "/opt/qt-a")
@@ -265,24 +374,29 @@ class PosixGlobalFileTests(unittest.TestCase):
                 env, home=self.home, shell_name="zsh", platform_name="darwin"
             )
             self.assertEqual(result.platform, "posix")
-            self.assertEqual(result.script_path, self.config_dir / "global.sh")
+            self.assertEqual(
+                result.script_path, self.config_dir / "global-cpp.sh"
+            )
             self.assertEqual(result.startup_file, rc)
             self.assertTrue(result.script_path.is_file())
             script_text = result.script_path.read_text(encoding="utf-8")
-            self.assertIn("export JCEVNS_KIT=kit-a", script_text)
+            self.assertIn("export JCEVNS_CPP_KIT=kit-a", script_text)
             self.assertIn("unset -f __jcevns_filter", script_text)
             rc_text = rc.read_text(encoding="utf-8")
             self.assertIn("export EXISTING=1", rc_text)
-            self.assertEqual(rc_text.count("# >>> JCEVNS >>>"), 1)
+            self.assertEqual(rc_text.count("# >>> JCEVNS CPP >>>"), 1)
             self.assertIn(str(result.script_path), rc_text)
 
-            # 第二次运行：替换区块而不是追加，global.sh 也更新成新 kit。
+            # 第二次运行：替换区块而不是追加，global-cpp.sh 也更新成新 kit。
             env_b = synthetic_posix_env("kit-b", "/opt/kit-b", "/opt/qt-b")
             apply_posix_global(env_b, home=self.home, shell_name="zsh", platform_name="darwin")
             rc_text = rc.read_text(encoding="utf-8")
-            self.assertEqual(rc_text.count("# >>> JCEVNS >>>"), 1)
-            self.assertEqual(rc_text.count("# <<< JCEVNS <<<"), 1)
-            self.assertIn("export JCEVNS_KIT=kit-b", result.script_path.read_text(encoding="utf-8"))
+            self.assertEqual(rc_text.count("# >>> JCEVNS CPP >>>"), 1)
+            self.assertEqual(rc_text.count("# <<< JCEVNS CPP <<<"), 1)
+            self.assertIn(
+                "export JCEVNS_CPP_KIT=kit-b",
+                result.script_path.read_text(encoding="utf-8"),
+            )
             self.assertNotIn("kit-a", result.script_path.read_text(encoding="utf-8"))
 
     def test_apply_posix_global_creates_missing_rc(self) -> None:
@@ -296,12 +410,12 @@ class PosixGlobalFileTests(unittest.TestCase):
 
     def test_remove_managed_block_only_removes_block(self) -> None:
         original = "export A=1\n"
-        block = make_managed_block(Path("/tmp/jcevns/global.sh"))
-        combined = update_managed_block(original, block)
-        self.assertEqual(remove_managed_block(combined), (original, True))
-        self.assertEqual(remove_managed_block(original), (original, False))
+        block = make_managed_block(Path("/tmp/jcevns/global-cpp.sh"), "CPP")
+        combined = update_managed_block(original, block, "CPP")
+        self.assertEqual(remove_managed_block(combined, "CPP"), (original, True))
+        self.assertEqual(remove_managed_block(original, "CPP"), (original, False))
         with self.assertRaisesRegex(JcevnsError, "标记不完整"):
-            remove_managed_block("# >>> JCEVNS >>>\nbroken")
+            remove_managed_block("# >>> JCEVNS CPP >>>\nbroken", "CPP")
 
     def test_clear_posix_global_removes_script_and_blocks_but_keeps_content(self) -> None:
         env = synthetic_posix_env("kit-a", "/opt/kit-a", "/opt/qt-a")
@@ -309,48 +423,117 @@ class PosixGlobalFileTests(unittest.TestCase):
         zshrc.write_text("export EXISTING=1\n", encoding="utf-8")
         bashrc = self.home / ".bashrc"
         bashrc.write_text("export USER_BASH=1\n", encoding="utf-8")
+        c_env = synthetic_posix_env(
+            "kit-c", "/opt/kit-c", "/opt/qt-c", language="c"
+        )
         with isolated_env(self.config_dir):
             apply_posix_global(
                 env, home=self.home, shell_name="zsh", platform_name="darwin"
             )
-            # 在另一个启动文件里也放一份受管区块，确保清理不只看当前 $SHELL。
-            block = make_managed_block(self.config_dir / "global.sh")
+            # C 语言也有自己的脚本和区块，清理 Cpp 时不能动它。
+            apply_posix_global(
+                c_env, home=self.home, shell_name="zsh", platform_name="darwin"
+            )
+            # 在另一个启动文件里也放一份 Cpp 受管区块，确保清理扫描标准启动文件。
+            block = make_managed_block(
+                self.config_dir / "global-cpp.sh", "CPP"
+            )
             bashrc.write_text(
-                update_managed_block(bashrc.read_text(encoding="utf-8"), block),
+                update_managed_block(
+                    bashrc.read_text(encoding="utf-8"), block, "CPP"
+                ),
                 encoding="utf-8",
             )
-            result = clear_posix_global(home=self.home)
+            result = clear_posix_global(home=self.home, language_codes=("cpp",))
             self.assertTrue(result.changed)
-            self.assertTrue(result.script_removed)
+            self.assertEqual(result.languages, ("cpp",))
+            self.assertEqual(
+                result.scripts_removed,
+                (self.config_dir / "global-cpp.sh",),
+            )
             self.assertEqual(set(result.startup_files), {zshrc, bashrc})
-            self.assertFalse((self.config_dir / "global.sh").exists())
-            self.assertEqual(zshrc.read_text(encoding="utf-8"), "export EXISTING=1\n")
+            self.assertFalse((self.config_dir / "global-cpp.sh").exists())
+            self.assertTrue((self.config_dir / "global-c.sh").is_file())
+            zsh_text = zshrc.read_text(encoding="utf-8")
+            self.assertIn("export EXISTING=1", zsh_text)
+            self.assertNotIn("# >>> JCEVNS CPP >>>", zsh_text)
+            self.assertIn("# >>> JCEVNS C >>>", zsh_text)
             self.assertEqual(bashrc.read_text(encoding="utf-8"), "export USER_BASH=1\n")
 
+            # 不带语言清理全部：剩下的 C 脚本和区块也被移除。
             again = clear_posix_global(home=self.home)
-            self.assertFalse(again.changed)
-            self.assertFalse(again.script_removed)
-            self.assertEqual(again.startup_files, ())
+            self.assertTrue(again.changed)
+            self.assertEqual(
+                again.scripts_removed, (self.config_dir / "global-c.sh",)
+            )
+            self.assertEqual(
+                zshrc.read_text(encoding="utf-8"), "export EXISTING=1\n"
+            )
+            third = clear_posix_global(home=self.home)
+            self.assertFalse(third.changed)
+            self.assertEqual(third.scripts_removed, ())
+            self.assertEqual(third.startup_files, ())
 
 
 def synthetic_windows_env(
     path_entries: tuple[str, ...],
     libs: tuple[str, ...],
+    language: str = "cpp",
 ) -> KitEnvironment:
+    prefix = language.upper()
+    managed = tuple(
+        f"JCEVNS_{prefix}_{suffix}"
+        for suffix in (
+            "KIT",
+            "HOME",
+            "COMPILER",
+            "CONSTRUCTOR",
+            "LIBRARIES",
+            "PATH",
+            "CMAKE_PREFIX_PATH",
+            "EXTRA_ENV",
+        )
+    )
     variables = {
-        "JCEVNS_KIT": "new-kit",
-        "JCEVNS_LANGUAGE": "cpp",
-        "JCEVNS_HOME": "C:\\New\\compiler",
-        "JCEVNS_COMPILER": "C:\\New\\compiler\\bin\\g++.exe",
-        "JCEVNS_CONSTRUCTOR": "C:\\New\\ninja\\ninja.exe",
-        "JCEVNS_LIBRARIES": ";".join(libs),
-        "JCEVNS_PATH": ";".join(path_entries),
-        "JCEVNS_CMAKE_PREFIX_PATH": ";".join(libs),
+        managed[0]: "new-kit",
+        managed[1]: "C:\\New\\compiler",
+        managed[2]: "C:\\New\\compiler\\bin\\g++.exe",
+        managed[3]: "C:\\New\\ninja\\ninja.exe",
+        managed[4]: ";".join(libs),
+        managed[5]: ";".join(path_entries),
+        managed[6]: ";".join(libs),
+        managed[7]: "",
     }
     return KitEnvironment(
+        language=language,
         variables=variables,
         path_entries=path_entries,
-        cmake_prefix_entries=libs,
+        path_variable=managed[5],
+        extra_variables={},
+        extra_env_variable=managed[7],
+        tracked_lists=(
+            TrackedList("CMAKE_PREFIX_PATH", managed[6], tuple(libs)),
+        ),
+        managed_variables=managed,
+    )
+
+
+def with_extra_variables(
+    env: KitEnvironment, extra_variables: dict[str, str]
+) -> KitEnvironment:
+    variables = dict(env.variables)
+    variables[env.extra_env_variable] = ";".join(
+        sorted(extra_variables, key=str.casefold)
+    )
+    return KitEnvironment(
+        language=env.language,
+        variables=variables,
+        path_entries=env.path_entries,
+        path_variable=env.path_variable,
+        extra_variables=dict(extra_variables),
+        extra_env_variable=env.extra_env_variable,
+        tracked_lists=env.tracked_lists,
+        managed_variables=env.managed_variables,
     )
 
 
@@ -364,18 +547,18 @@ class WindowsGlobalPlanTests(unittest.TestCase):
         values = {
             "Path": ("C:\\Base;C:\\Tools", 2),
             "CMAKE_PREFIX_PATH": ("C:\\UserPrefix;C:\\OldQt", 1),
-            "JCEVNS_PATH": ("C:\\Old\\bin", 1),
-            "JCEVNS_CMAKE_PREFIX_PATH": ("C:\\OldQt", 1),
-            "JCEVNS_KIT": ("old-kit", 1),
+            "JCEVNS_CPP_PATH": ("C:\\Old\\bin", 1),
+            "JCEVNS_CPP_CMAKE_PREFIX_PATH": ("C:\\OldQt", 1),
+            "JCEVNS_CPP_KIT": ("old-kit", 1),
         }
         writes, deletes = plan_windows_global(values, env)
         self.assertEqual(deletes, set())
-        self.assertEqual(writes["Path"], ("%JCEVNS_PATH%;C:\\Base;C:\\Tools", 2))
+        self.assertEqual(writes["Path"], ("%JCEVNS_CPP_PATH%;C:\\Base;C:\\Tools", 2))
         self.assertEqual(writes["CMAKE_PREFIX_PATH"], ("D:\\NewQt;C:\\UserPrefix", 1))
-        self.assertEqual(writes["JCEVNS_KIT"], ("new-kit", 1))
-        self.assertEqual(writes["JCEVNS_CMAKE_PREFIX_PATH"], ("D:\\NewQt", 1))
+        self.assertEqual(writes["JCEVNS_CPP_KIT"], ("new-kit", 1))
+        self.assertEqual(writes["JCEVNS_CPP_CMAKE_PREFIX_PATH"], ("D:\\NewQt", 1))
         self.assertEqual(
-            writes["JCEVNS_PATH"],
+            writes["JCEVNS_CPP_PATH"],
             ("C:\\New\\compiler\\bin;C:\\New\\ninja", 1),
         )
         self.assertNotIn("OldQt", writes["CMAKE_PREFIX_PATH"][0])
@@ -388,50 +571,46 @@ class WindowsGlobalPlanTests(unittest.TestCase):
             applied.pop(name, None)
         writes2, deletes2 = plan_windows_global(applied, env)
         self.assertEqual(deletes2, set())
-        self.assertEqual(writes2["Path"][0].count("%JCEVNS_PATH%"), 1)
+        self.assertEqual(writes2["Path"][0].count("%JCEVNS_CPP_PATH%"), 1)
         self.assertEqual(writes2["CMAKE_PREFIX_PATH"], ("D:\\NewQt;C:\\UserPrefix", 1))
 
     def test_path_type_is_forced_to_expand_sz(self) -> None:
         env = synthetic_windows_env(("C:\\New\\bin",), ())
         values = {"Path": ("C:\\Base", 1)}
         writes, _ = plan_windows_global(values, env)
-        self.assertEqual(writes["Path"], ("%JCEVNS_PATH%;C:\\Base", 2))
-        self.assertIn("JCEVNS_KIT", writes)
+        self.assertEqual(writes["Path"], ("%JCEVNS_CPP_PATH%;C:\\Base", 2))
+        self.assertIn("JCEVNS_CPP_KIT", writes)
 
     def test_removing_only_library_deletes_empty_cmake_prefix(self) -> None:
         env = synthetic_windows_env(("C:\\New\\bin",), ())
         values = {
-            "Path": ("C:\\Base;%JCEVNS_PATH%", 2),
+            "Path": ("C:\\Base;%JCEVNS_CPP_PATH%", 2),
             "CMAKE_PREFIX_PATH": ("C:\\OldQt", 1),
-            "JCEVNS_CMAKE_PREFIX_PATH": ("C:\\OldQt", 1),
+            "JCEVNS_CPP_CMAKE_PREFIX_PATH": ("C:\\OldQt", 1),
         }
         writes, deletes = plan_windows_global(values, env)
         self.assertEqual(deletes, {"CMAKE_PREFIX_PATH"})
         self.assertNotIn("CMAKE_PREFIX_PATH", writes)
-        self.assertEqual(writes["JCEVNS_CMAKE_PREFIX_PATH"], ("", 1))
-        self.assertEqual(writes["Path"][0].count("%JCEVNS_PATH%"), 1)
+        self.assertEqual(writes["JCEVNS_CPP_CMAKE_PREFIX_PATH"], ("", 1))
+        self.assertEqual(writes["Path"][0].count("%JCEVNS_CPP_PATH%"), 1)
 
     def test_msvc_extra_variables_are_written_and_stale_ones_deleted(self) -> None:
         base_env = synthetic_windows_env(("C:\\New\\bin",), ())
-        variables = dict(base_env.variables)
-        variables["JCEVNS_EXTRA_ENV"] = "INCLUDE;LIB"
-        env = KitEnvironment(
-            variables=variables,
-            path_entries=base_env.path_entries,
-            cmake_prefix_entries=base_env.cmake_prefix_entries,
-            extra_variables={"INCLUDE": "C:\\NewInc", "LIB": "C:\\NewLib"},
+        env = with_extra_variables(
+            base_env,
+            {"INCLUDE": "C:\\NewInc", "LIB": "C:\\NewLib"},
         )
         values = {
             "Path": ("C:\\Base", 2),
             "INCLUDE": ("C:\\OldInc", 1),
             "LIB": ("C:\\OldLib", 1),
             "OLDVAR": ("old", 1),
-            "JCEVNS_EXTRA_ENV": ("INCLUDE;LIB;OLDVAR", 1),
+            "JCEVNS_CPP_EXTRA_ENV": ("INCLUDE;LIB;OLDVAR", 1),
         }
         writes, deletes = plan_windows_global(values, env)
         self.assertEqual(writes["INCLUDE"], ("C:\\NewInc", 1))
         self.assertEqual(writes["LIB"], ("C:\\NewLib", 1))
-        self.assertEqual(writes["JCEVNS_EXTRA_ENV"], ("INCLUDE;LIB", 1))
+        self.assertEqual(writes["JCEVNS_CPP_EXTRA_ENV"], ("INCLUDE;LIB", 1))
         self.assertIn("OLDVAR", deletes)
         self.assertNotIn("INCLUDE", deletes)
         self.assertNotIn("LIB", deletes)
@@ -442,26 +621,20 @@ class WindowsGlobalPlanTests(unittest.TestCase):
             applied[name] = pair
         for name in deletes:
             applied.pop(name, None)
-        plain_vars = dict(base_env.variables)
-        plain_vars["JCEVNS_EXTRA_ENV"] = ""
-        plain_env = KitEnvironment(
-            variables=plain_vars,
-            path_entries=base_env.path_entries,
-            cmake_prefix_entries=base_env.cmake_prefix_entries,
-        )
+        plain_env = with_extra_variables(base_env, {})
         writes2, deletes2 = plan_windows_global(applied, plain_env)
         self.assertIn("INCLUDE", deletes2)
         self.assertIn("LIB", deletes2)
-        self.assertEqual(writes2["JCEVNS_EXTRA_ENV"], ("", 1))
+        self.assertEqual(writes2["JCEVNS_CPP_EXTRA_ENV"], ("", 1))
 
     def test_cleanup_plan_removes_managed_entries_only(self) -> None:
         values = {
-            "Path": ("%JCEVNS_PATH%;C:\\Base;%jcevns_path%;C:\\Tools", 2),
+            "Path": ("%JCEVNS_CPP_PATH%;C:\\Base;%jcevns_cpp_path%;C:\\Tools", 2),
             "CMAKE_PREFIX_PATH": ("C:\\OldQt;C:\\UserPrefix", 1),
-            "JCEVNS_CMAKE_PREFIX_PATH": ("C:\\OldQt", 1),
-            "JCEVNS_EXTRA_ENV": ("INCLUDE;LIB;GONE;Path", 1),
-            "JCEVNS_KIT": ("old-kit", 1),
-            "JCEVNS_PATH": ("C:\\Old\\bin", 1),
+            "JCEVNS_CPP_CMAKE_PREFIX_PATH": ("C:\\OldQt", 1),
+            "JCEVNS_CPP_EXTRA_ENV": ("INCLUDE;LIB;GONE;Path", 1),
+            "JCEVNS_CPP_KIT": ("old-kit", 1),
+            "JCEVNS_CPP_PATH": ("C:\\Old\\bin", 1),
             "INCLUDE": ("C:\\Inc", 1),
             "LIB": ("C:\\Lib", 2),
             "GONE": ("gone", 1),
@@ -473,10 +646,10 @@ class WindowsGlobalPlanTests(unittest.TestCase):
         self.assertEqual(
             deletes,
             {
-                "JCEVNS_KIT",
-                "JCEVNS_PATH",
-                "JCEVNS_CMAKE_PREFIX_PATH",
-                "JCEVNS_EXTRA_ENV",
+                "JCEVNS_CPP_KIT",
+                "JCEVNS_CPP_PATH",
+                "JCEVNS_CPP_CMAKE_PREFIX_PATH",
+                "JCEVNS_CPP_EXTRA_ENV",
                 "INCLUDE",
                 "LIB",
                 "GONE",
@@ -489,12 +662,57 @@ class WindowsGlobalPlanTests(unittest.TestCase):
         values = {
             "Path": ("C:\\Base", 2),
             "CMAKE_PREFIX_PATH": ("C:\\OldQt", 1),
-            "JCEVNS_CMAKE_PREFIX_PATH": ("C:\\OldQt", 1),
-            "JCEVNS_KIT": ("old-kit", 1),
+            "JCEVNS_CPP_CMAKE_PREFIX_PATH": ("C:\\OldQt", 1),
+            "JCEVNS_CPP_KIT": ("old-kit", 1),
         }
         writes, deletes = plan_windows_global_cleanup(values)
         self.assertEqual(writes, {})
-        self.assertEqual(deletes, {"CMAKE_PREFIX_PATH", "JCEVNS_KIT", "JCEVNS_CMAKE_PREFIX_PATH"})
+        self.assertEqual(
+            deletes,
+            {
+                "CMAKE_PREFIX_PATH",
+                "JCEVNS_CPP_KIT",
+                "JCEVNS_CPP_CMAKE_PREFIX_PATH",
+            },
+        )
+
+    def test_cleanup_plan_can_limit_to_one_language(self) -> None:
+        values = {
+            "Path": ("%JCEVNS_CPP_PATH%;%JCEVNS_C_PATH%;C:\\Base", 2),
+            "CMAKE_PREFIX_PATH": ("D:\\QtCpp;D:\\QtC;C:\\UserPrefix", 1),
+            "JCEVNS_CPP_CMAKE_PREFIX_PATH": ("D:\\QtCpp", 1),
+            "JCEVNS_C_CMAKE_PREFIX_PATH": ("D:\\QtC", 1),
+            "JCEVNS_CPP_KIT": ("cpp-kit", 1),
+            "JCEVNS_C_KIT": ("c-kit", 1),
+            "JCEVNS_CPP_PATH": ("C:\\cpp", 1),
+            "JCEVNS_C_PATH": ("C:\\c", 1),
+            "JCEVNS_CPP_EXTRA_ENV": ("INCLUDE", 1),
+            "INCLUDE": ("C:\\NewInc", 1),
+        }
+        writes, deletes = plan_windows_global_cleanup(values, ["cpp"])
+        self.assertEqual(
+            deletes,
+            {
+                "JCEVNS_CPP_KIT",
+                "JCEVNS_CPP_PATH",
+                "JCEVNS_CPP_CMAKE_PREFIX_PATH",
+                "JCEVNS_CPP_EXTRA_ENV",
+                "INCLUDE",
+            },
+        )
+        self.assertEqual(writes["Path"], ("%JCEVNS_C_PATH%;C:\\Base", 2))
+        self.assertEqual(
+            writes["CMAKE_PREFIX_PATH"], ("D:\\QtC;C:\\UserPrefix", 1)
+        )
+
+        writes_all, deletes_all = plan_windows_global_cleanup(values)
+        self.assertEqual(writes_all["Path"], ("C:\\Base", 2))
+        self.assertEqual(
+            writes_all["CMAKE_PREFIX_PATH"], ("C:\\UserPrefix", 1)
+        )
+        self.assertIn("JCEVNS_C_KIT", deletes_all)
+        self.assertIn("JCEVNS_C_PATH", deletes_all)
+        self.assertIn("JCEVNS_C_CMAKE_PREFIX_PATH", deletes_all)
 
     def test_cleanup_plan_nothing_to_do(self) -> None:
         self.assertEqual(
@@ -554,8 +772,8 @@ class WindowsGlobalApplyTests(unittest.TestCase):
             {
                 "Path": ("C:\\Base", 2),
                 "CMAKE_PREFIX_PATH": ("C:\\UserPrefix;C:\\OldQt", 1),
-                "JCEVNS_PATH": ("C:\\Old\\bin", 1),
-                "JCEVNS_CMAKE_PREFIX_PATH": ("C:\\OldQt", 1),
+                "JCEVNS_CPP_PATH": ("C:\\Old\\bin", 1),
+                "JCEVNS_CPP_CMAKE_PREFIX_PATH": ("C:\\OldQt", 1),
             }
         )
         env = synthetic_windows_env(
@@ -569,22 +787,25 @@ class WindowsGlobalApplyTests(unittest.TestCase):
 
         self.assertEqual(result.platform, "windows")
         self.assertIn("Path", result.written)
-        self.assertIn("JCEVNS_KIT", result.written)
+        self.assertIn("JCEVNS_CPP_KIT", result.written)
         broadcast.assert_called_once()
-        self.assertEqual(fake.store["Path"], ("%JCEVNS_PATH%;C:\\Base", 2))
+        self.assertEqual(fake.store["Path"], ("%JCEVNS_CPP_PATH%;C:\\Base", 2))
         self.assertEqual(
             fake.store["CMAKE_PREFIX_PATH"], ("D:\\NewQt;C:\\UserPrefix", 1)
         )
-        self.assertEqual(fake.store["JCEVNS_KIT"], ("new-kit", 1))
-        self.assertEqual(fake.store["JCEVNS_PATH"][0], "C:\\New\\compiler\\bin;C:\\New\\ninja")
+        self.assertEqual(fake.store["JCEVNS_CPP_KIT"], ("new-kit", 1))
+        self.assertEqual(
+            fake.store["JCEVNS_CPP_PATH"][0],
+            "C:\\New\\compiler\\bin;C:\\New\\ninja",
+        )
         self.assertNotIn("C:\\OldQt", fake.store["CMAKE_PREFIX_PATH"][0])
 
     def test_apply_deletes_empty_cmake_prefix(self) -> None:
         fake = _FakeWinreg(
             {
-                "Path": ("C:\\Base;%JCEVNS_PATH%", 2),
+                "Path": ("C:\\Base;%JCEVNS_CPP_PATH%", 2),
                 "CMAKE_PREFIX_PATH": ("C:\\OldQt", 1),
-                "JCEVNS_CMAKE_PREFIX_PATH": ("C:\\OldQt", 1),
+                "JCEVNS_CPP_CMAKE_PREFIX_PATH": ("C:\\OldQt", 1),
             }
         )
         env = synthetic_windows_env(("C:\\New\\bin",), ())
@@ -593,17 +814,17 @@ class WindowsGlobalApplyTests(unittest.TestCase):
         ):
             apply_windows_global(env)
         self.assertNotIn("CMAKE_PREFIX_PATH", fake.store)
-        self.assertEqual(fake.store["JCEVNS_CMAKE_PREFIX_PATH"], ("", 1))
+        self.assertEqual(fake.store["JCEVNS_CPP_CMAKE_PREFIX_PATH"], ("", 1))
 
     def test_clear_removes_managed_registry_values_and_keeps_user_values(self) -> None:
         fake = _FakeWinreg(
             {
-                "Path": ("%JCEVNS_PATH%;C:\\Base", 2),
+                "Path": ("%JCEVNS_CPP_PATH%;C:\\Base", 2),
                 "CMAKE_PREFIX_PATH": ("D:\\NewQt;C:\\UserPrefix", 1),
-                "JCEVNS_CMAKE_PREFIX_PATH": ("D:\\NewQt", 1),
-                "JCEVNS_KIT": ("kit", 1),
-                "JCEVNS_PATH": ("C:\\New\\bin", 1),
-                "JCEVNS_EXTRA_ENV": ("INCLUDE;LIB", 1),
+                "JCEVNS_CPP_CMAKE_PREFIX_PATH": ("D:\\NewQt", 1),
+                "JCEVNS_CPP_KIT": ("kit", 1),
+                "JCEVNS_CPP_PATH": ("C:\\New\\bin", 1),
+                "JCEVNS_CPP_EXTRA_ENV": ("INCLUDE;LIB", 1),
                 "INCLUDE": ("C:\\NewInc", 1),
                 "LIB": ("C:\\NewLib", 1),
                 "USER_ONLY": ("keep", 1),
@@ -616,18 +837,18 @@ class WindowsGlobalApplyTests(unittest.TestCase):
 
         self.assertTrue(result.changed)
         self.assertEqual(result.platform, "windows")
-        self.assertIn("JCEVNS_KIT", result.removed_variables)
+        self.assertIn("JCEVNS_CPP_KIT", result.removed_variables)
         self.assertIn("INCLUDE", result.removed_variables)
         self.assertIn("LIB", result.removed_variables)
         self.assertTrue(result.path_cleaned)
-        self.assertTrue(result.cmake_prefix_cleaned)
+        self.assertEqual(result.tracked_env_cleaned, ("CMAKE_PREFIX_PATH",))
         self.assertEqual(fake.store["Path"], ("C:\\Base", 2))
         self.assertEqual(fake.store["CMAKE_PREFIX_PATH"], ("C:\\UserPrefix", 1))
         for name in (
-            "JCEVNS_KIT",
-            "JCEVNS_PATH",
-            "JCEVNS_EXTRA_ENV",
-            "JCEVNS_CMAKE_PREFIX_PATH",
+            "JCEVNS_CPP_KIT",
+            "JCEVNS_CPP_PATH",
+            "JCEVNS_CPP_EXTRA_ENV",
+            "JCEVNS_CPP_CMAKE_PREFIX_PATH",
             "INCLUDE",
             "LIB",
         ):
@@ -672,9 +893,9 @@ class PowerShellHookIntegrationTests(unittest.TestCase):
                 "Remove-Item Env:JCEVNS_SHELL_EVAL -ErrorAction SilentlyContinue",
                 "$env:PATH = 'C:\\Windows\\System32'",
                 f"Invoke-Expression (& {ps_quote(sys.executable)} -m jcevns init powershell | Out-String)",
-                f"jcevns use {ps_quote('ps-kit')}",
-                "Write-Output ('KIT=' + $env:JCEVNS_KIT)",
-                "Write-Output ('HOME=' + $env:JCEVNS_HOME)",
+                f"jcevns use cpp {ps_quote('ps-kit')}",
+                "Write-Output ('KIT=' + $env:JCEVNS_CPP_KIT)",
+                "Write-Output ('HOME=' + $env:JCEVNS_CPP_HOME)",
                 "Write-Output ('CMAKE=' + $env:CMAKE_PREFIX_PATH)",
                 "$entries = $env:PATH -split ';'",
                 f"Write-Output ('HAS_BIN=' + [string]($entries -contains {ps_quote(str(tc.bin_dir))}))",

@@ -1,4 +1,8 @@
-"""语言注册表：目前只实现 C/C++，其余语言保留为扩展点。"""
+"""语言注册表与语言专属命令行字段定义。
+
+现在支持 C 和 Cpp 两种语言；它们在底层共享工具链逻辑，但在 JCEvns 里是
+两个独立的语言：有各自的 kit、环境变量前缀和命令参数。
+"""
 
 from __future__ import annotations
 
@@ -12,55 +16,77 @@ class Language:
     code: str
     display_name: str
     aliases: tuple[str, ...]
-    implemented: bool = False
+    env_prefix: str
+    implemented: bool = True
 
 
-# TODO: 可扩展：接入新语言时，在 LANGUAGES 中新增一项并设 implemented=True，
-# 同时为该语言提供环境变量 / CMake 预设 / 路径识别适配器（见 compilers.py、
-# environment.py、presets.py 中的 TODO）。未实现的语言统一返回“仍在开发中”。
+@dataclass(frozen=True)
+class FieldSpec:
+    """一种语言的 kit 字段如何出现在 add / set 命令里。"""
+
+    name: str
+    flag: str
+    short_flag: str | None
+    metavar: str
+    help: str
+    set_help: str | None = None
+    kind: str = "string"  # string / path_list
+    required: bool = False
+
+    @property
+    def dest(self) -> str:
+        # argparse 把参数值放在 field_<name> 属性里，避免和各命令的公共参数冲突。
+        return f"field_{self.name}"
+
+
+# TODO: 可扩展：接入新语言时在 LANGUAGES 增加一项（填写 code、别名、环境变量
+# 前缀），并在 adapters.py 注册对应的 LanguageAdapter。未注册 / 未实现的语言在
+# add / set / use 等命令入口会直接报“无法识别该语言”。
 LANGUAGES: tuple[Language, ...] = (
     Language(
-        code="cpp",
-        display_name="C/C++",
-        aliases=("c", "c++", "cpp", "cxx", "cplusplus"),
-        implemented=True,
+        code="c",
+        display_name="C",
+        aliases=("c",),
+        env_prefix="C",
     ),
-    Language("java", "Java", ("java",)),
-    Language("python", "Python", ("python", "py")),
-    Language("rust", "Rust", ("rust", "rs")),
-    Language("go", "Go", ("go", "golang")),
-    Language("csharp", "C#", ("c#", "csharp", "cs")),
-    Language("javascript", "JavaScript", ("javascript", "js")),
-    Language("typescript", "TypeScript", ("typescript", "ts")),
-    Language("kotlin", "Kotlin", ("kotlin", "kt")),
-    Language("php", "PHP", ("php",)),
-    Language("ruby", "Ruby", ("ruby", "rb")),
-    Language("lua", "Lua", ("lua",)),
+    Language(
+        code="cpp",
+        display_name="Cpp",
+        aliases=("cpp", "c++", "cxx", "cplusplus"),
+        env_prefix="CPP",
+    ),
 )
 
 _BY_ALIAS: dict[str, Language] = {
-    alias.lower(): language for language in LANGUAGES for alias in language.aliases
+    alias.casefold(): language for language in LANGUAGES for alias in language.aliases
 }
 _BY_CODE: dict[str, Language] = {language.code: language for language in LANGUAGES}
 
 
+def supported_language_names() -> str:
+    return "、".join(language.display_name for language in LANGUAGES if language.implemented)
+
+
 def resolve_language(token: str) -> Language | None:
-    """按名称或别名查找语言；找不到返回 None。"""
-    return _BY_ALIAS.get(token.strip().lower())
+    """按名称或别名查找语言；大小写不敏感。"""
+    return _BY_ALIAS.get(token.strip().casefold())
 
 
 def get_language(code: str) -> Language | None:
     """按配置里保存的 code 查找语言。"""
-    return _BY_CODE.get(code)
+    return _BY_CODE.get(code.casefold())
 
 
 def require_implemented_language(token: str) -> Language:
-    """add / set --language 使用：解析并确保语言已经实现。"""
+    """add / set / use 等命令的语言入口：解析并确保该语言已经实现。"""
     language = resolve_language(token)
-    if language is None:
-        raise JcevnsError(f"未知语言：{token}")
-    if not language.implemented:
-        # 计划里约定的提示语，原样输出。
-        raise JcevnsError("仍在开发中")
+    if language is None or not language.implemented:
+        raise JcevnsError(
+            f"无法识别该语言：{token}（目前支持 {supported_language_names()}）"
+        )
     return language
 
+
+def language_tokens() -> str:
+    """给帮助文本使用的语言名称列表。"""
+    return "、".join(language.display_name for language in LANGUAGES)

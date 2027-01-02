@@ -1,14 +1,11 @@
 """global 命令：把 kit 的环境写入用户级持久配置。
 
 - Windows：写 HKCU\\Environment（用户环境变量），并广播设置变更。
-  PATH 中只加入一次 `%JCEVNS_PATH%`，以后切 kit 只改 JCEVNS_PATH 等
-  变量的值，用户 PATH 本身不需要变。
-- Linux / macOS：写配置目录下的 global.sh，并在当前登录 shell 的
-  启动文件里维护一段受管区块，区块只负责 source global.sh。
-
-`global --clear` 负责撤回上述写入：Windows 删除受管变量、PATH 占位与
-注入的 CMAKE_PREFIX_PATH 条目；Linux / macOS 删除 global.sh 和启动文件
-里的受管区块。配置里的 kit 不受影响。
+  每种语言有自己的 PATH 占位符（%JCEVNS_CPP_PATH% 之类）和变量组，
+  所以 C 与 Cpp 的全局环境可以同时存在。
+- Linux / macOS：每种语言写配置目录下自己的 global-<lang>.sh，并在当前
+  登录 shell 的启动文件里维护一段该语言专用的受管区块。
+- global --clear [--language LANG] 可以清理指定语言或全部语言的持久环境。
 """
 
 from __future__ import annotations
@@ -18,32 +15,19 @@ import shlex
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping
+from typing import Mapping, Sequence
 
-from .environment import KitEnvironment, merge_path_list, render_posix_global_script
+from .adapters import iter_adapters, require_adapter
+from .env_spec import KitEnvironment, merge_path_list
+from .environment import render_posix_global_script
 from .errors import JcevnsError
+from .languages import get_language
 from .paths import config_dir
 
-_RC_START = "# >>> JCEVNS >>>"
-_RC_END = "# <<< JCEVNS <<<"
-
-# Windows 注册表值类型（避免在非 Windows 上 import winreg）。
 _REG_SZ = 1
 _REG_EXPAND_SZ = 2
 
-# 由 global 写入 / 清理的用户级变量名。故意不按 JCEVNS_* 前缀匹配，
-# 以免误删用户自己可能设置的 JCEVNS_CONFIG_DIR 等变量。
-_MANAGED_VARIABLES = (
-    "JCEVNS_KIT",
-    "JCEVNS_LANGUAGE",
-    "JCEVNS_HOME",
-    "JCEVNS_COMPILER",
-    "JCEVNS_CONSTRUCTOR",
-    "JCEVNS_LIBRARIES",
-    "JCEVNS_PATH",
-    "JCEVNS_CMAKE_PREFIX_PATH",
-    "JCEVNS_EXTRA_ENV",
-)
+_RC_FILES = (".bashrc", ".bash_profile", ".bash_login", ".profile", ".zshrc")
 
 
 @dataclass(frozen=True)
@@ -59,11 +43,11 @@ class GlobalCleanupResult:
     """`global --clear` 的结果。"""
 
     platform: str
+    languages: tuple[str, ...] = ()
     removed_variables: tuple[str, ...] = ()
     path_cleaned: bool = False
-    cmake_prefix_cleaned: bool = False
-    script_path: Path | None = None
-    script_removed: bool = False
+    tracked_env_cleaned: tuple[str, ...] = ()
+    scripts_removed: tuple[Path, ...] = ()
     startup_files: tuple[Path, ...] = ()
 
     @property
@@ -71,8 +55,8 @@ class GlobalCleanupResult:
         return bool(
             self.removed_variables
             or self.path_cleaned
-            or self.cmake_prefix_cleaned
-            or self.script_removed
+            or self.tracked_env_cleaned
+            or self.scripts_removed
             or self.startup_files
         )
 
@@ -83,6 +67,12 @@ def _find_value_name(values: Mapping[str, tuple[str, int]], wanted: str) -> str 
         if name.casefold() == key:
             return name
     return None
+
+
+def _target_adapters(language_codes: Sequence[str] | None):
+    if language_codes is None:
+        return list(iter_adapters())
+    return [require_adapter(code) for code in language_codes]
 
 
 def plan_windows_global(
@@ -97,22 +87,21 @@ def plan_windows_global(
     writes: dict[str, tuple[str, int]] = {}
     deletes: set[str] = set()
 
-    # 1) 普通 JCEVNS_* 变量。保留原变量名大小写，值用 REG_SZ。
+    # 1) 本语言的全部受管 JCEVNS_<LANG>_* 变量。
     for key, value in kit_env.variables.items():
         existing_name = _find_value_name(values, key)
         writes[existing_name or key] = (value, _REG_SZ)
 
-    # 1b) MSVC 额外变量（INCLUDE/LIB/LIBPATH 等）。
-    #     上一个 kit 注入、而这个 kit 不再提供的变量要在写入后删除，
-    #     否则从 MSVC 切回 MinGW 时旧值会留在用户环境里。
-    old_extra_name = _find_value_name(values, "JCEVNS_EXTRA_ENV")
+    # 1b) MSVC 额外变量（INCLUDE/LIB/LIBPATH 等）。只清理本语言上一次
+    #     kit 注入、而这次不再提供的变量；其它语言的清单不动。
+    old_extra_name = _find_value_name(values, kit_env.extra_env_variable)
     old_extra = (
         [name for name in values[old_extra_name][0].split(";") if name]
         if old_extra_name
         else []
     )
     new_extra_keys = {key.casefold() for key in kit_env.extra_variables}
-    fixed_keys = {key.casefold() for key in kit_env.variables}
+    fixed_keys = {key.casefold() for key in kit_env.managed_variables}
     for key, value in kit_env.extra_variables.items():
         existing_name = _find_value_name(values, key)
         if existing_name and values[existing_name][1] in (_REG_SZ, _REG_EXPAND_SZ):
@@ -127,112 +116,121 @@ def plan_windows_global(
         if existing_name:
             deletes.add(existing_name)
 
-    # 2) PATH：确保且仅确保出现一次 %JCEVNS_PATH%。
-    #    类型必须是 REG_EXPAND_SZ，Windows 才会在创建新进程时展开变量。
+    # 2) PATH：确保且仅确保出现一次本语言的占位符。
     path_name = _find_value_name(values, "Path")
     current_path = values[path_name][0] if path_name else ""
     path_entries = current_path.split(";") if current_path else []
-    placeholder = "%JCEVNS_PATH%"
+    placeholder = f"%{kit_env.path_variable}%"
     if not any(entry.casefold() == placeholder.casefold() for entry in path_entries):
         path_entries.insert(0, placeholder)
     writes[path_name or "Path"] = (";".join(path_entries), _REG_EXPAND_SZ)
 
-    # 3) CMAKE_PREFIX_PATH：先把上一个 kit 注入的库目录去掉，再加新的。
-    #    这是“官方变量”，只保留用户原本的其它条目，避免反复切换时累积。
-    prefix_name = _find_value_name(values, "CMAKE_PREFIX_PATH")
-    current_prefix = values[prefix_name][0] if prefix_name else ""
-    old_name = _find_value_name(values, "JCEVNS_CMAKE_PREFIX_PATH")
-    old_injected = values[old_name][0] if old_name else ""
-    merged_prefix = merge_path_list(
-        current_prefix,
-        old_injected,
-        kit_env.cmake_prefix_entries,
-        sep=";",
-        case_insensitive=True,
-    )
-    if merged_prefix:
-        if prefix_name and values[prefix_name][1] in (_REG_SZ, _REG_EXPAND_SZ):
-            prefix_type = values[prefix_name][1]
-        else:
-            prefix_type = _REG_SZ
-        writes[prefix_name or "CMAKE_PREFIX_PATH"] = (merged_prefix, prefix_type)
-    elif prefix_name:
-        deletes.add(prefix_name)
+    # 3) 需要“删旧加新”的官方变量（目前是 CMAKE_PREFIX_PATH）。
+    for tracked in kit_env.tracked_lists:
+        env_name = tracked.env_name
+        env_key = _find_value_name(values, env_name)
+        current = values[env_key][0] if env_key else ""
+        old_name = _find_value_name(values, tracked.tracker_name)
+        old_injected = values[old_name][0] if old_name else ""
+        merged = merge_path_list(
+            current,
+            old_injected,
+            tracked.entries,
+            sep=";",
+            case_insensitive=True,
+        )
+        if merged:
+            if env_key and values[env_key][1] in (_REG_SZ, _REG_EXPAND_SZ):
+                typ = values[env_key][1]
+            else:
+                typ = _REG_SZ
+            writes[env_key or env_name] = (merged, typ)
+        elif env_key:
+            deletes.add(env_key)
 
     return writes, deletes
 
 
 def plan_windows_global_cleanup(
     values: Mapping[str, tuple[str, int]],
+    language_codes: Sequence[str] | None = None,
 ) -> tuple[dict[str, tuple[str, int]], set[str]]:
     """计算 `global --clear` 要改回 / 删除的用户环境变量。
 
-    只处理 jcevns 自己写入的内容：受管 JCEVNS_* 变量、按
-    JCEVNS_EXTRA_ENV 清单记录的 MSVC 额外变量、Path 中的 %JCEVNS_PATH%
-    占位，以及 CMAKE_PREFIX_PATH 中由上一个 kit 注入的目录。
+    language_codes 为 None 时清理所有已支持的语言；否则只清理指定语言的
+    变量组、PATH 占位符和注入的官方变量条目。
     """
+    adapters = _target_adapters(language_codes)
     writes: dict[str, tuple[str, int]] = {}
     deletes: set[str] = set()
 
-    # 受管的 JCEVNS_* 变量：只删固定名单，不按前缀误删用户变量。
-    for name in _MANAGED_VARIABLES:
-        existing_name = _find_value_name(values, name)
-        if existing_name:
-            deletes.add(existing_name)
-
-    # MSVC 额外变量：按上一次 global 写下的名单删除。
-    extra_name = _find_value_name(values, "JCEVNS_EXTRA_ENV")
-    extra_names = (
-        [item for item in values[extra_name][0].split(";") if item]
-        if extra_name
-        else []
-    )
+    extra_names: set[str] = set()
+    for adapter in adapters:
+        for name in adapter.managed_variable_names():
+            existing = _find_value_name(values, name)
+            if existing:
+                deletes.add(existing)
+        extra_key = _find_value_name(values, adapter.extra_env_variable())
+        if extra_key:
+            for item in values[extra_key][0].split(";"):
+                if item:
+                    extra_names.add(item)
     for name in extra_names:
-        folded = name.casefold()
-        if folded in ("path", "cmake_prefix_path"):
-            # 防止被篡改的名单误删这两项特殊变量。
+        if name.casefold() in ("path", "cmake_prefix_path"):
+            # 防止被篡改的 JCEVNS_<LANG>_EXTRA_ENV 名单误删这两个特殊变量。
             continue
-        existing_name = _find_value_name(values, name)
-        if existing_name:
-            deletes.add(existing_name)
+        existing = _find_value_name(values, name)
+        if existing:
+            deletes.add(existing)
 
-    # PATH：只去掉 %JCEVNS_PATH% 占位，保留用户原有目录和顺序。
+    # 2) PATH：去掉本语言（或全部目标语言）的占位符。
+    placeholders = {
+        f"%{adapter.path_variable()}%".casefold() for adapter in adapters
+    }
     path_name = _find_value_name(values, "Path")
     if path_name:
         current_path = values[path_name][0]
         entries = current_path.split(";") if current_path else []
         kept = [
-            entry for entry in entries if entry.casefold() != "%jcevns_path%"
+            entry for entry in entries if entry.casefold() not in placeholders
         ]
         if len(kept) != len(entries):
             writes[path_name] = (";".join(kept), _REG_EXPAND_SZ)
 
-    # CMAKE_PREFIX_PATH：去掉上一个 kit 注入的目录，保留用户条目。
-    prefix_name = _find_value_name(values, "CMAKE_PREFIX_PATH")
-    injected_name = _find_value_name(values, "JCEVNS_CMAKE_PREFIX_PATH")
-    if prefix_name and injected_name:
-        injected = {
-            entry.casefold()
-            for entry in values[injected_name][0].split(";")
-            if entry
-        }
-        current_prefix = values[prefix_name][0]
-        kept_prefix = [
+    # 3) 官方变量：按目标语言 tracker 里记录的条目移除。
+    tracked_injected: dict[str, set[str]] = {}
+    for adapter in adapters:
+        for env_name, tracker_name in adapter.tracked_variables():
+            tracker_key = _find_value_name(values, tracker_name)
+            if not tracker_key:
+                continue
+            injected = tracked_injected.setdefault(env_name, set())
+            for entry in values[tracker_key][0].split(";"):
+                if entry:
+                    injected.add(entry.casefold())
+
+    for env_name, injected in tracked_injected.items():
+        env_key = _find_value_name(values, env_name)
+        if not env_key:
+            continue
+        current = values[env_key][0]
+        entries = current.split(";") if current else []
+        kept = [
             entry
-            for entry in (current_prefix.split(";") if current_prefix else [])
+            for entry in entries
             if entry and entry.casefold() not in injected
         ]
-        if kept_prefix:
-            new_value = ";".join(kept_prefix)
-            if new_value != current_prefix:
-                typ = (
-                    values[prefix_name][1]
-                    if values[prefix_name][1] in (_REG_SZ, _REG_EXPAND_SZ)
-                    else _REG_SZ
-                )
-                writes[prefix_name] = (new_value, typ)
+        if len(kept) == len(entries):
+            continue
+        if kept:
+            typ = (
+                values[env_key][1]
+                if values[env_key][1] in (_REG_SZ, _REG_EXPAND_SZ)
+                else _REG_SZ
+            )
+            writes[env_key] = (";".join(kept), typ)
         else:
-            deletes.add(prefix_name)
+            deletes.add(env_key)
 
     return writes, deletes
 
@@ -241,7 +239,9 @@ def _read_windows_environment() -> dict[str, tuple[str, int]]:
     import winreg
 
     values: dict[str, tuple[str, int]] = {}
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_READ) as key:
+    with winreg.OpenKey(
+        winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_READ
+    ) as key:
         index = 0
         while True:
             try:
@@ -307,14 +307,18 @@ def apply_windows_global(kit_env: KitEnvironment) -> GlobalResult:
     )
 
 
-def clear_windows_global() -> GlobalCleanupResult:
+def clear_windows_global(
+    language_codes: Sequence[str] | None = None,
+) -> GlobalCleanupResult:
     """撤回 `global` 写到 HKCU\\Environment 的受管内容。"""
     if os.name != "nt":
         raise JcevnsError("当前系统不是 Windows")
     import winreg
 
+    adapters = _target_adapters(language_codes)
+    codes = tuple(adapter.language.code for adapter in adapters)
     values = _read_windows_environment()
-    writes, deletes = plan_windows_global_cleanup(values)
+    writes, deletes = plan_windows_global_cleanup(values, codes)
 
     access = winreg.KEY_SET_VALUE | winreg.KEY_QUERY_VALUE
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, access) as key:
@@ -332,21 +336,40 @@ def clear_windows_global() -> GlobalCleanupResult:
     if writes or deletes:
         _broadcast_environment_change()
 
-    changed_prefix = any(
-        name.casefold() == "cmake_prefix_path" for name in writes
-    ) or any(name.casefold() == "cmake_prefix_path" for name in deletes)
+    changed_keys = {name.casefold() for name in writes} | {
+        name.casefold() for name in deletes
+    }
+    tracked_names: list[str] = []
+    for adapter in adapters:
+        for env_name, _ in adapter.tracked_variables():
+            if env_name not in tracked_names:
+                tracked_names.append(env_name)
+    tracked_cleaned = tuple(
+        env_name
+        for env_name in tracked_names
+        if env_name.casefold() in changed_keys
+    )
     return GlobalCleanupResult(
         platform="windows",
+        languages=codes,
         removed_variables=tuple(sorted(deletes, key=str.casefold)),
         path_cleaned=any(name.casefold() == "path" for name in writes),
-        cmake_prefix_cleaned=changed_prefix,
+        tracked_env_cleaned=tracked_cleaned,
     )
 
 
-def update_managed_block(text: str, block: str) -> str:
-    """在文本中替换或追加一段由 JCEVNS 标记包裹的区块。"""
-    start_index = text.find(_RC_START)
-    end_index = text.find(_RC_END)
+def rc_markers(env_prefix: str) -> tuple[str, str]:
+    return (
+        f"# >>> JCEVNS {env_prefix} >>>",
+        f"# <<< JCEVNS {env_prefix} <<<",
+    )
+
+
+def update_managed_block(text: str, block: str, env_prefix: str) -> str:
+    """把启动文件里的本语言受管区块替换成 block，没有则追加。"""
+    start_marker, end_marker = rc_markers(env_prefix)
+    start_index = text.find(start_marker)
+    end_index = text.find(end_marker)
     if start_index == -1 and end_index == -1:
         if text and not text.endswith("\n"):
             text += "\n"
@@ -355,24 +378,25 @@ def update_managed_block(text: str, block: str) -> str:
         return text + block + "\n"
     if start_index == -1 or end_index == -1 or end_index < start_index:
         raise JcevnsError("shell 启动文件中的 JCEVNS 标记不完整，请先手动修复")
-
-    end_of_block = end_index + len(_RC_END)
+    end_of_block = end_index + len(end_marker)
     return text[:start_index] + block + text[end_of_block:]
 
 
-def remove_managed_block(text: str) -> tuple[str, bool]:
-    """移除启动文件里的受管区块；返回 (新内容, 是否改动)。
+def remove_managed_block(text: str, env_prefix: str) -> tuple[str, bool]:
+    """移除启动文件里本语言的受管区块；返回 (新内容, 是否改动)。
 
-    只删两个标记之间的区块和写入时附带的分隔空行，不碰用户前后的内容。
+    只删两个标记之间的区块和写入时附带的分隔空行，不碰用户前后的内容，
+    也不碰其它语言的受管区块。
     """
-    start_index = text.find(_RC_START)
-    end_index = text.find(_RC_END)
+    start_marker, end_marker = rc_markers(env_prefix)
+    start_index = text.find(start_marker)
+    end_index = text.find(end_marker)
     if start_index == -1 and end_index == -1:
         return text, False
     if start_index == -1 or end_index == -1 or end_index < start_index:
         raise JcevnsError("shell 启动文件中的 JCEVNS 标记不完整，请先手动修复")
 
-    end_of_block = end_index + len(_RC_END)
+    end_of_block = end_index + len(end_marker)
     before = text[:start_index]
     after = text[end_of_block:]
     # update_managed_block 在区块前加一个空行作为分隔，在区块后补一个换行。
@@ -388,16 +412,17 @@ def remove_managed_block(text: str) -> tuple[str, bool]:
     return combined, True
 
 
-def make_managed_block(script_path: Path) -> str:
-    """生成启动文件里的受管区块。"""
+def make_managed_block(script_path: Path, env_prefix: str) -> str:
+    """生成启动文件里本语言的受管区块。"""
+    start_marker, end_marker = rc_markers(env_prefix)
     quoted = shlex.quote(str(script_path))
     return "\n".join(
         [
-            _RC_START,
+            start_marker,
             f"if [ -f {quoted} ]; then",
             f"    . {quoted}",
             "fi",
-            _RC_END,
+            end_marker,
         ]
     )
 
@@ -457,17 +482,24 @@ def apply_posix_global(
     platform_name: str | None = None,
     rc_file: Path | None = None,
 ) -> GlobalResult:
-    """写入 global.sh，并在 shell 启动文件里维护 source 区块。"""
+    """写入本语言的 global 脚本，并在 shell 启动文件里维护受管区块。"""
     home_dir = home or Path.home()
     platform = platform_name or sys.platform
-    script_path = config_dir() / "global.sh"
+    language = get_language(kit_env.language)
+    if language is None:
+        raise JcevnsError(f"无法识别的语言：{kit_env.language}")
+    script_path = config_dir() / f"global-{language.code}.sh"
     script_text = render_posix_global_script(kit_env)
     _atomic_write_text(script_path, script_text)
 
     if rc_file is None:
         if shell_name is None:
             env_shell = os.environ.get("SHELL")
-            shell_name = Path(env_shell).name if env_shell else ("zsh" if platform == "darwin" else "bash")
+            shell_name = (
+                Path(env_shell).name
+                if env_shell
+                else ("zsh" if platform == "darwin" else "bash")
+            )
         rc_file = posix_rc_path(home_dir, shell_name, platform)
 
     try:
@@ -479,8 +511,8 @@ def apply_posix_global(
             f"shell 启动文件不是 UTF-8 编码，未修改：{rc_file}（{exc}）"
         ) from exc
 
-    block = make_managed_block(script_path)
-    updated = update_managed_block(existing, block)
+    block = make_managed_block(script_path, language.env_prefix)
+    updated = update_managed_block(existing, block, language.env_prefix)
     _atomic_write_text(rc_file, updated)
     return GlobalResult(
         platform="posix",
@@ -489,42 +521,62 @@ def apply_posix_global(
     )
 
 
-def clear_posix_global(home: Path | None = None) -> GlobalCleanupResult:
-    """删除 global.sh，并从已写入的 bash/zsh 启动文件移除受管区块。"""
+def clear_posix_global(
+    home: Path | None = None,
+    language_codes: Sequence[str] | None = None,
+) -> GlobalCleanupResult:
+    """删除指定语言（或全部语言）的 global 脚本和启动文件受管区块。"""
     home_dir = home or Path.home()
-    script_path = config_dir() / "global.sh"
-    startup_files: list[Path] = []
+    adapters = _target_adapters(language_codes)
+    codes = tuple(adapter.language.code for adapter in adapters)
 
-    # global 只会写这些标准启动文件；逐个检查，避免依赖当前 bash/zsh 环境。
-    for name in (".bashrc", ".bash_profile", ".bash_login", ".profile", ".zshrc"):
+    # 先读入标准启动文件，再逐个语言移除区块；最后才写回，遇到标记错误
+    # 不会留下改到一半的文件。
+    texts: dict[Path, str] = {}
+    changed: set[Path] = set()
+    for name in _RC_FILES:
         rc_file = home_dir / name
         if not rc_file.is_file():
             continue
         try:
-            text = rc_file.read_text(encoding="utf-8")
+            texts[rc_file] = rc_file.read_text(encoding="utf-8")
         except OSError as exc:
             raise JcevnsError(f"读取 shell 启动文件失败：{rc_file}（{exc}）") from exc
         except UnicodeDecodeError as exc:
             raise JcevnsError(
                 f"shell 启动文件不是 UTF-8 编码，未修改：{rc_file}（{exc}）"
             ) from exc
-        updated, changed = remove_managed_block(text)
-        if changed:
-            _atomic_write_text(rc_file, updated)
-            startup_files.append(rc_file)
 
-    script_removed = False
-    if script_path.exists():
-        try:
-            script_path.unlink()
-            script_removed = True
-        except OSError as exc:
-            raise JcevnsError(f"删除全局环境文件失败：{script_path}（{exc}）") from exc
+    for adapter in adapters:
+        for rc_file, text in texts.items():
+            updated, was_changed = remove_managed_block(
+                text, adapter.language.env_prefix
+            )
+            if was_changed:
+                texts[rc_file] = updated
+                changed.add(rc_file)
+
+    startup_files: list[Path] = []
+    for rc_file in sorted(changed, key=str):
+        _atomic_write_text(rc_file, texts[rc_file])
+        startup_files.append(rc_file)
+
+    scripts_removed: list[Path] = []
+    for adapter in adapters:
+        script_path = config_dir() / f"global-{adapter.language.code}.sh"
+        if script_path.exists():
+            try:
+                script_path.unlink()
+            except OSError as exc:
+                raise JcevnsError(
+                    f"删除全局环境文件失败：{script_path}（{exc}）"
+                ) from exc
+            scripts_removed.append(script_path)
 
     return GlobalCleanupResult(
         platform="posix",
-        script_path=script_path,
-        script_removed=script_removed,
+        languages=codes,
+        scripts_removed=tuple(scripts_removed),
         startup_files=tuple(startup_files),
     )
 
@@ -535,7 +587,7 @@ def apply_global(kit_env: KitEnvironment) -> GlobalResult:
     return apply_posix_global(kit_env)
 
 
-def clear_global() -> GlobalCleanupResult:
+def clear_global(language_codes: Sequence[str] | None = None) -> GlobalCleanupResult:
     if os.name == "nt":
-        return clear_windows_global()
-    return clear_posix_global()
+        return clear_windows_global(language_codes)
+    return clear_posix_global(language_codes=language_codes)

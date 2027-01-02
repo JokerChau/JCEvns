@@ -7,6 +7,7 @@ import re
 import sys
 
 from . import __version__
+from .adapters import all_field_specs
 from .commands import (
     cmd_add,
     cmd_clear,
@@ -19,6 +20,7 @@ from .commands import (
     cmd_use,
 )
 from .errors import JcevnsError
+from .languages import language_tokens, supported_language_names
 
 
 def _translate_argparse_error(message: str) -> str:
@@ -70,22 +72,49 @@ def _ensure_console_encoding() -> None:
                 pass
 
 
+def _add_field_arguments(parser: argparse.ArgumentParser, *, for_set: bool) -> None:
+    """把各语言适配器声明的字段注册成命令行参数。
+
+    当前只有 C/Cpp 共用的一套 --compiler/--constructor/--library/--generator。
+    新语言只需在适配器里声明自己的 FieldSpec，这里会自动加进 add / set；
+    命令执行时再按所选语言校验参数和必填项。
+    """
+    for spec in all_field_specs().values():
+        flags = [spec.flag]
+        if spec.short_flag:
+            flags.append(spec.short_flag)
+        kwargs: dict[str, object] = {
+            "dest": spec.dest,
+            "metavar": spec.metavar,
+            "default": None,
+            "help": spec.set_help if for_set and spec.set_help else spec.help,
+        }
+        if spec.kind == "path_list":
+            kwargs.update(nargs="*", action="extend")
+        parser.add_argument(*flags, **kwargs)
+
+
 def build_parser() -> tuple[JcevnsArgumentParser, dict[str, argparse.ArgumentParser]]:
     epilog = (
         "示例：\n"
-        "  jcevns add --language C --kitname myCEnv --compiler E:\\...\\mingw64 "
+        "  jcevns add c --kitname myCEnv --compiler E:\\...\\mingw64 "
         "--constructor E:\\...\\ninja.exe\n"
-        "  jcevns add -l C++ -k qt-mingw -c E:\\...\\mingw64 -b E:\\...\\ninja.exe "
-        "-L E:\\CodeTool\\Qt\\6.12.0\\mingw_64\n"
-        "  jcevns set --kitname myCEnv --new-name gcc16 --language C++\n"
-        "  jcevns use myCEnv                # 在当前终端切换（需先加载 shell 集成）\n"
-        "  jcevns use myCEnv --ide          # 同时在当前目录生成 CMakeUserPresets.json\n"
-        "  jcevns global myCEnv             # 写入用户级持久环境\n"
+        "  jcevns add cpp --kitname myCppEnv --compiler E:\\...\\mingw64 "
+        "--constructor E:\\...\\ninja.exe -L E:\\CodeTool\\Qt\\6.12.0\\mingw_64\n"
+        "  jcevns set cpp --kitname myCppEnv --new-name gcc16\n"
+        "  jcevns use cpp myCppEnv          # 在当前终端切换（需先加载 shell 集成）\n"
+        "  jcevns use cpp myCppEnv --ide    # 同时在当前目录生成 CMakeUserPresets.json\n"
+        "  jcevns global cpp myCppEnv       # 写入用户级持久环境\n"
+        "  jcevns global --clear --language cpp\n"
+        "  jcevns del myCEnv                # 删除所有语言中叫 myCEnv 的 kit（会询问 y/n）\n"
         "  jcevns help add                  # 查看子命令帮助"
     )
     parser = JcevnsArgumentParser(
         prog="jcevns",
-        description="JCEvns —— 按 kit 管理 C/C++ 开发环境（编译器、构建器、库路径）。",
+        description=(
+            "JCEvns —— 按语言和 kit 管理开发环境（编译器、构建器、库路径）。"
+            f"当前支持：{supported_language_names()}。"
+        ),
         epilog=epilog,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -107,86 +136,80 @@ def build_parser() -> tuple[JcevnsArgumentParser, dict[str, argparse.ArgumentPar
         return item
 
     # ---- add ---------------------------------------------------------------
-    p = add_sub("add", "添加一套环境配置（kit）")
+    p = add_sub("add", "添加一套指定语言的环境配置（kit）")
     p.add_argument(
-        "--language", "-l", required=True, metavar="LANG",
-        help="语言，例如 C、C++（两者等价）；目前只实现 C/C++，其它语言输出“仍在开发中”",
+        "language", metavar="LANG",
+        help=f"语言：{language_tokens()}（大小写不敏感）",
     )
     p.add_argument(
         "--kitname", "-k", required=True, metavar="NAME",
-        help="kit 名称，例如 myCEnv；不能与已有名称重复",
+        help="kit 名称，例如 myCEnv；同一语言内不能重复，不同语言可以同名",
     )
-    p.add_argument(
-        "--compiler", "-c", required=True, metavar="PATH",
-        help="编译器可执行文件（g++.exe / clang++.exe），或含 bin/ 的根目录",
-    )
-    p.add_argument(
-        "--constructor", "-b", required=True, metavar="PATH",
-        help="构建器可执行文件（ninja.exe、mingw32-make.exe、make.exe 等）或包含它的目录",
-    )
-    p.add_argument(
-        "--library", "-L", nargs="*", action="extend", default=None, metavar="PATH",
-        help="库目录，可写多个或多次；省略表示没有库",
-    )
-    p.add_argument(
-        "--generator", "-g", default=None, metavar="NAME",
-        help="可选：显式指定 CMake 生成器（如 'Visual Studio 18 2026'、'MSYS Makefiles'）；省略时按构建器自动判断",
-    )
+    _add_field_arguments(p, for_set=False)
     p.set_defaults(func=cmd_add)
 
     # ---- set ---------------------------------------------------------------
-    p = add_sub("set", "修改已有 kit 的字段或改名字")
+    p = add_sub("set", "修改指定语言下已有 kit 的字段或改名字")
+    p.add_argument(
+        "language", metavar="LANG",
+        help=f"语言：{language_tokens()}（大小写不敏感）；kit 创建后不能改语言",
+    )
     p.add_argument(
         "--kitname", "-k", required=True, metavar="OLD_NAME",
         help="要修改的已有 kit 名称",
     )
     p.add_argument(
         "--new-name", "-n", metavar="NEW_NAME",
-        help="给这套 kit 改一个新名字；不能与配置里已有的名字相同",
+        help="给这套 kit 改一个新名字；同一语言内不能与已有名字相同",
     )
-    p.add_argument(
-        "--language", "-l", metavar="LANG",
-        help="修改语言（清空后重新配置时也要用它补回语言）",
-    )
-    p.add_argument("--compiler", "-c", metavar="PATH", help="修改编译器路径")
-    p.add_argument("--constructor", "-b", metavar="PATH", help="修改构建器路径")
-    p.add_argument(
-        "--library", "-L", nargs="*", action="extend", default=None, metavar="PATH",
-        help="全量替换库目录（原有库会被删除）；只写 -L 不带值表示清空库",
-    )
-    p.add_argument(
-        "--generator", "-g", default=None, metavar="NAME",
-        help="显式指定 CMake 生成器；传空字符串表示恢复按构建器自动判断",
-    )
+    _add_field_arguments(p, for_set=True)
     p.set_defaults(func=cmd_set)
 
     # ---- del ---------------------------------------------------------------
-    p = add_sub("del", "从配置记录里删除 kit（--all 删除全部）")
+    p = add_sub("del", "从配置记录里删除 kit（支持 --language 与 --all；会询问 y/n）")
     p.add_argument("kits", nargs="*", metavar="KIT", help="要删除的 kit 名称，可多个")
     p.add_argument(
         "--all", "-a", action="store_true",
-        help="删除所有配置；即使同时写了 kit 名称也会忽略它们",
+        help="删除范围内所有 kit；即使同时写了 kit 名称也会忽略它们",
+    )
+    p.add_argument(
+        "--language", metavar="LANG",
+        help=(
+            f"只处理该语言（{language_tokens()}）；省略表示在所有语言中查找。"
+            "与 --all 一起用时删除该语言的全部 kit"
+        ),
     )
     p.set_defaults(func=cmd_del)
 
     # ---- clear -------------------------------------------------------------
-    p = add_sub("clear", "清空 kit 的所有字段，但保留 kit 名称（--all 清空全部 kit 的字段）")
+    p = add_sub("clear", "清空 kit 的语言专属字段，但保留 kit 名称和语言（会询问 y/n）")
     p.add_argument("kits", nargs="*", metavar="KIT", help="要清空的 kit 名称，可多个")
     p.add_argument(
         "--all", "-a", action="store_true",
-        help="清空所有 kit 的字段；即使同时写了 kit 名称也会忽略它们",
+        help="清空范围内所有 kit 的字段；即使同时写了 kit 名称也会忽略它们",
+    )
+    p.add_argument(
+        "--language", metavar="LANG",
+        help=(
+            f"只处理该语言（{language_tokens()}）；省略表示在所有语言中查找。"
+            "与 --all 一起用时清空该语言的全部 kit"
+        ),
     )
     p.set_defaults(func=cmd_clear)
 
     # ---- use ---------------------------------------------------------------
     p = add_sub(
         "use",
-        "在当前终端使用某个 kit（需加载 shell 集成）；可同时生成 CMake 预设",
+        "在当前终端使用某个 kit（需加载 shell 集成）；可同时生成 IDE 预设",
     )
-    p.add_argument("kit", metavar="KIT", help="已有的 kit 名称")
+    p.add_argument(
+        "language", metavar="LANG",
+        help=f"语言：{language_tokens()}（大小写不敏感）",
+    )
+    p.add_argument("kit", metavar="KIT", help="该语言下已有的 kit 名称")
     p.add_argument(
         "--ide", "-i", action="store_true",
-        help="在当前目录生成 / 合并 CMakeUserPresets.json",
+        help="按所选语言生成 / 合并 IDE 预设（C/Cpp 目前生成 CMakeUserPresets.json）",
     )
     p.set_defaults(func=cmd_use)
 
@@ -196,14 +219,25 @@ def build_parser() -> tuple[JcevnsArgumentParser, dict[str, argparse.ArgumentPar
         "把某个 kit 写入用户级持久环境（新终端 / IDE 生效），或用 --clear 清理",
     )
     p.add_argument(
+        "language", nargs="?", metavar="LANG",
+        help=f"语言：{language_tokens()}（大小写不敏感）；使用 --clear 时省略",
+    )
+    p.add_argument(
         "kit", nargs="?", metavar="KIT",
-        help="已有的 kit 名称；使用 --clear 时省略",
+        help="该语言下已有的 kit 名称；使用 --clear 时省略",
     )
     p.add_argument(
         "--clear", action="store_true",
         help=(
-            "清理 Jcevns 写入的用户级持久环境：JCEVNS_*、PATH 中的占位、"
-            "注入的 CMAKE_PREFIX_PATH、MSVC 额外变量，以及 global.sh 和启动文件受管区块"
+            "清理 Jcevns 写入的用户级持久环境；默认清理所有语言，"
+            "可用 --language 限定语言"
+        ),
+    )
+    p.add_argument(
+        "--language", dest="language_option", metavar="LANG",
+        help=(
+            f"配合 --clear 使用：只清理该语言（{language_tokens()}）写入的环境；"
+            "省略表示清理所有语言"
         ),
     )
     p.set_defaults(func=cmd_global)
@@ -229,7 +263,11 @@ def build_parser() -> tuple[JcevnsArgumentParser, dict[str, argparse.ArgumentPar
 
     # ---- shell -------------------------------------------------------------
     p = add_sub("shell", "打开一个已加载 kit 环境的新终端")
-    p.add_argument("kit", metavar="KIT", help="已有的 kit 名称")
+    p.add_argument(
+        "language", metavar="LANG",
+        help=f"语言：{language_tokens()}（大小写不敏感）",
+    )
+    p.add_argument("kit", metavar="KIT", help="该语言下已有的 kit 名称")
     p.add_argument(
         "--shell", metavar="SHELL",
         help="要启动的 shell：powershell / pwsh / cmd / bash / zsh；省略则自动选择",
@@ -238,10 +276,17 @@ def build_parser() -> tuple[JcevnsArgumentParser, dict[str, argparse.ArgumentPar
 
     # ---- run ---------------------------------------------------------------
     p = add_sub("run", "用某个 kit 的环境临时运行一条命令")
-    p.add_argument("kit", metavar="KIT", help="已有的 kit 名称")
+    p.add_argument(
+        "language", metavar="LANG",
+        help=f"语言：{language_tokens()}（大小写不敏感）",
+    )
+    p.add_argument("kit", metavar="KIT", help="该语言下已有的 kit 名称")
     p.add_argument(
         "command", nargs=argparse.REMAINDER, metavar="-- COMMAND ...",
-        help="要运行的命令，建议用 -- 分隔，例如：jcevns run myCEnv -- g++ --version",
+        help=(
+            "要运行的命令，建议用 -- 分隔，例如："
+            "jcevns run cpp myCppEnv -- g++ --version"
+        ),
     )
     p.set_defaults(func=cmd_run)
 

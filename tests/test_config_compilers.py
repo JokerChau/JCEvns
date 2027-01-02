@@ -41,32 +41,57 @@ class ConfigStoreTests(TempDirTest):
     def test_roundtrip(self) -> None:
         store = ConfigStore(self.tmp / "config.json")
         kits = {
-            "myCEnv": Kit(
-                name="myCEnv",
-                language="cpp",
-                compiler="E:/x/bin/g++.exe",
-                constructor="E:/x/ninja.exe",
-                generator="Visual Studio 18 2026",
-                libraries=["E:/qt"],
-            ),
-            "empty": Kit(name="empty"),
+            "c": {
+                "myCEnv": Kit(
+                    name="myCEnv",
+                    language="c",
+                    fields={
+                        "compiler": "E:/x/bin/gcc.exe",
+                        "constructor": "E:/x/ninja.exe",
+                        "generator": "",
+                        "libraries": ["E:/qt"],
+                    },
+                ),
+            },
+            "cpp": {
+                "myCEnv": Kit(
+                    name="myCEnv",
+                    language="cpp",
+                    fields={
+                        "compiler": "E:/x/bin/g++.exe",
+                        "constructor": "E:/x/ninja.exe",
+                        "generator": "Visual Studio 18 2026",
+                        "libraries": ["E:/qt"],
+                    },
+                ),
+                "empty": Kit(
+                    name="empty",
+                    language="cpp",
+                    fields={
+                        "compiler": "",
+                        "constructor": "",
+                        "generator": "",
+                        "libraries": [],
+                    },
+                ),
+            },
         }
         store.save(kits)
         loaded = store.load()
-        self.assertEqual(list(loaded), ["myCEnv", "empty"])
-        self.assertEqual(loaded["myCEnv"], kits["myCEnv"])
-        self.assertTrue(loaded["empty"].is_empty())
+        self.assertEqual(loaded, kits)
+        self.assertTrue(loaded["cpp"]["empty"].is_empty())
 
         data = json.loads(store.path.read_text(encoding="utf-8"))
-        self.assertEqual(data["version"], 1)
-        self.assertIn("myCEnv", data["kits"])
+        self.assertEqual(data["version"], 2)
+        self.assertIn("myCEnv", data["kits"]["c"])
+        self.assertIn("myCEnv", data["kits"]["cpp"])
         self.assertEqual(list(self.tmp.glob("config.json.tmp-*")), [])
 
     def test_missing_file_is_empty(self) -> None:
         store = ConfigStore(self.tmp / "missing.json")
         self.assertEqual(store.load(), {})
 
-    def test_old_config_without_generator_loads_as_auto(self) -> None:
+    def test_old_version_config_is_rejected(self) -> None:
         path = self.tmp / "old-config.json"
         path.write_text(
             json.dumps(
@@ -84,9 +109,8 @@ class ConfigStoreTests(TempDirTest):
             ),
             encoding="utf-8",
         )
-        loaded = ConfigStore(path).load()["old"]
-        self.assertEqual(loaded.generator, "")
-        self.assertEqual(loaded.compiler, "E:/x/bin/g++.exe")
+        with self.assertRaisesRegex(JcevnsError, "不支持的配置文件版本"):
+            ConfigStore(path).load()
 
     def test_bad_json_and_version(self) -> None:
         path = self.tmp / "config.json"
@@ -103,7 +127,7 @@ class ConfigStoreTests(TempDirTest):
     def test_bad_kit_payload(self) -> None:
         path = self.tmp / "config.json"
         path.write_text(
-            json.dumps({"version": 1, "kits": {"x": {"libraries": "not-a-list"}}}),
+            json.dumps({"version": 2, "kits": {"cpp": {"x": {"libraries": 123}}}}),
             encoding="utf-8",
         )
         with self.assertRaisesRegex(JcevnsError, "libraries"):
@@ -278,14 +302,16 @@ class CompilerTests(TempDirTest):
 
 
 class LanguageTests(unittest.TestCase):
-    def test_aliases_and_todo(self) -> None:
-        for token in ("C", "c++", "CPP", "cxx"):
+    def test_aliases_are_case_insensitive_and_separate(self) -> None:
+        for token in ("C", "c"):
+            self.assertEqual(require_implemented_language(token).code, "c")
+        for token in ("Cpp", "cpp", "CPP", "c++", "cxx"):
             self.assertEqual(require_implemented_language(token).code, "cpp")
-        self.assertEqual(resolve_language("java").display_name, "Java")
-        with self.assertRaisesRegex(JcevnsError, "^仍在开发中$"):
-            require_implemented_language("Java")
-        with self.assertRaisesRegex(JcevnsError, "未知语言"):
-            require_implemented_language("brainfuck")
+        self.assertEqual(resolve_language("CPP").display_name, "Cpp")
+        self.assertIsNone(resolve_language("java"))
+        for token in ("Java", "brainfuck", "CSharp"):
+            with self.assertRaisesRegex(JcevnsError, "无法识别该语言"):
+                require_implemented_language(token)
 
 
 if __name__ == "__main__":

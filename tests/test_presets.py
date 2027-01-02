@@ -36,25 +36,28 @@ class PresetTests(unittest.TestCase):
         self.kit = Kit(
             name="kit",
             language="cpp",
-            compiler=str(self.tc.compiler),
-            constructor=str(self.tc.ninja),
-            libraries=[str(self.tc.qt)],
+            fields={
+                "compiler": str(self.tc.compiler),
+                "constructor": str(self.tc.ninja),
+                "generator": "",
+                "libraries": [str(self.tc.qt)],
+            },
         )
 
     def test_build_configure_presets(self) -> None:
-        info = resolve_compiler(self.kit.compiler)
+        info = resolve_compiler(self.kit.fields["compiler"])
         presets = build_configure_presets(self.kit, info, self.tc.ninja)
         self.assertEqual(
             [preset["name"] for preset in presets],
-            ["jcevns-kit-debug", "jcevns-kit-release"],
+            ["jcevns-cpp-kit-debug", "jcevns-cpp-kit-release"],
         )
-        self.assertEqual(preset_names("kit"), {
-            "debug": "jcevns-kit-debug",
-            "release": "jcevns-kit-release",
+        self.assertEqual(preset_names("cpp", "kit"), {
+            "debug": "jcevns-cpp-kit-debug",
+            "release": "jcevns-cpp-kit-release",
         })
         debug, release = presets
         self.assertEqual(debug["generator"], "Ninja")
-        self.assertEqual(debug["binaryDir"], "${sourceDir}/out/build/jcevns-kit-debug")
+        self.assertEqual(debug["binaryDir"], "${sourceDir}/out/build/jcevns-cpp-kit-debug")
         self.assertEqual(debug["cacheVariables"]["CMAKE_BUILD_TYPE"], "Debug")
         self.assertEqual(release["cacheVariables"]["CMAKE_BUILD_TYPE"], "Release")
         for preset in presets:
@@ -70,7 +73,7 @@ class PresetTests(unittest.TestCase):
         )
         self.assertEqual(
             [preset["name"] for preset in build_presets],
-            ["jcevns-kit-debug-build", "jcevns-kit-release-build"],
+            ["jcevns-cpp-kit-debug-build", "jcevns-cpp-kit-release-build"],
         )
         for build_preset, configure_preset in zip(build_presets, presets):
             self.assertEqual(
@@ -80,14 +83,14 @@ class PresetTests(unittest.TestCase):
             self.assertNotIn("configuration", build_preset)
 
     def test_no_libraries_omits_cmake_prefix(self) -> None:
-        self.kit.libraries = []
-        info = resolve_compiler(self.kit.compiler)
+        self.kit.fields["libraries"] = []
+        info = resolve_compiler(self.kit.fields["compiler"])
         presets = build_configure_presets(self.kit, info, self.tc.ninja)
         for preset in presets:
             self.assertNotIn("CMAKE_PREFIX_PATH", preset["cacheVariables"])
 
     def test_make_constructors_are_supported(self) -> None:
-        info = resolve_compiler(self.kit.compiler)
+        info = resolve_compiler(self.kit.fields["compiler"])
         suffix = ".exe" if os.name == "nt" else ""
         cases = [
             (f"mingw32-make{suffix}", "MinGW Makefiles"),
@@ -105,14 +108,14 @@ class PresetTests(unittest.TestCase):
 
     def test_unknown_constructor_is_rejected(self) -> None:
         unknown = make_executable(self.tmp / "custom-builder.exe")
-        info = resolve_compiler(self.kit.compiler)
+        info = resolve_compiler(self.kit.fields["compiler"])
         with self.assertRaisesRegex(JcevnsError, "无法识别这个构建器"):
             build_configure_presets(self.kit, info, unknown)
 
     def test_generator_override_and_compatibility(self) -> None:
-        info = resolve_compiler(self.kit.compiler)
+        info = resolve_compiler(self.kit.fields["compiler"])
         make = make_executable(self.tmp / "make.exe")
-        self.kit.generator = "MSYS Makefiles"
+        self.kit.fields["generator"] = "MSYS Makefiles"
         presets = build_configure_presets(self.kit, info, make)
         for preset in presets:
             self.assertEqual(preset["generator"], "MSYS Makefiles")
@@ -120,12 +123,12 @@ class PresetTests(unittest.TestCase):
 
         # MSVC 专用生成器不能配 GCC 编译器。
         for generator in ("NMake Makefiles", "NMake Makefiles JOM", "Visual Studio 18 2026"):
-            self.kit.generator = generator
+            self.kit.fields["generator"] = generator
             with self.assertRaisesRegex(JcevnsError, "需要 MSVC"):
                 build_configure_presets(self.kit, info, make)
 
         # 显式生成器覆盖会压过按构建器名称的自动判断：gmake 走 MSYS 也允许。
-        self.kit.generator = "MinGW Makefiles"
+        self.kit.fields["generator"] = "MinGW Makefiles"
         presets = build_configure_presets(self.kit, info, make)
         self.assertTrue(all(p["generator"] == "MinGW Makefiles" for p in presets))
 
@@ -140,9 +143,12 @@ class PresetTests(unittest.TestCase):
         kit = Kit(
             name="msvckit",
             language="cpp",
-            compiler=str(info.executable),
-            constructor="",
-            libraries=[r"C:\Qt\6.12.0\msvc2026_64"],
+            fields={
+                "compiler": str(info.executable),
+                "constructor": "",
+                "generator": "",
+                "libraries": [r"C:\Qt\6.12.0\msvc2026_64"],
+            },
         )
         fake_env = MsvcEnvironment(
             variables={"INCLUDE": r"C:\VS\include", "LIB": r"C:\VS\lib"},
@@ -200,19 +206,19 @@ class PresetTests(unittest.TestCase):
             self.assertTrue(all("environment" not in preset for preset in build_presets))
 
             # 显式覆盖：即使 constructor 是 nmake，也可以强制用 VS 生成器。
-            kit.generator = "Visual Studio 18 2026"
+            kit.fields["generator"] = "Visual Studio 18 2026"
             presets = build_configure_presets(kit, info, nmake)
             self.assertTrue(all(p["generator"] == "Visual Studio 18 2026" for p in presets))
             self.assertTrue(all("CMAKE_MAKE_PROGRAM" not in p["cacheVariables"] for p in presets))
 
     def test_merge_preserves_other_presets_and_replaces_same_name(self) -> None:
-        info = resolve_compiler(self.kit.compiler)
+        info = resolve_compiler(self.kit.fields["compiler"])
         new_presets = build_configure_presets(self.kit, info, self.tc.ninja)
         existing = {
             "version": 3,
             "configurePresets": [
                 {"name": "user-preset"},
-                {"name": "jcevns-kit-debug", "generator": "Old", "stale": True},
+                {"name": "jcevns-cpp-kit-debug", "generator": "Old", "stale": True},
                 {"name": "jcevns-other-debug"},
             ],
             "buildPresets": [{"name": "user-build", "configurePreset": "user-preset"}],
@@ -224,9 +230,9 @@ class PresetTests(unittest.TestCase):
             names,
             [
                 "user-preset",
-                "jcevns-kit-debug",
+                "jcevns-cpp-kit-debug",
                 "jcevns-other-debug",
-                "jcevns-kit-release",
+                "jcevns-cpp-kit-release",
             ],
         )
         debug = merged["configurePresets"][1]
@@ -239,7 +245,7 @@ class PresetTests(unittest.TestCase):
         self.assertEqual(existing["configurePresets"][1]["generator"], "Old")
 
     def test_merge_build_presets_preserves_user_and_replaces_managed(self) -> None:
-        info = resolve_compiler(self.kit.compiler)
+        info = resolve_compiler(self.kit.fields["compiler"])
         new_configure = build_configure_presets(self.kit, info, self.tc.ninja)
         new_build = build_build_presets(
             self.kit, info, self.tc.ninja, new_configure
@@ -250,7 +256,7 @@ class PresetTests(unittest.TestCase):
             "buildPresets": [
                 {"name": "user-build", "configurePreset": "user-preset"},
                 {
-                    "name": "jcevns-kit-debug-build",
+                    "name": "jcevns-cpp-kit-debug-build",
                     "configurePreset": "old",
                     "stale": True,
                 },
@@ -262,8 +268,8 @@ class PresetTests(unittest.TestCase):
             names,
             [
                 "user-build",
-                "jcevns-kit-debug-build",
-                "jcevns-kit-release-build",
+                "jcevns-cpp-kit-debug-build",
+                "jcevns-cpp-kit-release-build",
             ],
         )
         self.assertNotIn("stale", merged["buildPresets"][1])
@@ -288,13 +294,17 @@ class PresetTests(unittest.TestCase):
         names = [item["name"] for item in data["configurePresets"]]
         self.assertEqual(
             names,
-            ["user-preset", "jcevns-kit-debug", "jcevns-kit-release"],
+            [
+                "user-preset",
+                "jcevns-cpp-kit-debug",
+                "jcevns-cpp-kit-release",
+            ],
         )
         self.assertEqual(data["version"], 3)
         build_names = [item["name"] for item in data["buildPresets"]]
         self.assertEqual(
             build_names,
-            ["jcevns-kit-debug-build", "jcevns-kit-release-build"],
+            ["jcevns-cpp-kit-debug-build", "jcevns-cpp-kit-release-build"],
         )
 
         # 另一套 kit 的预设保留，追加新 kit。
@@ -302,9 +312,12 @@ class PresetTests(unittest.TestCase):
         kit_b = Kit(
             name="kit-b",
             language="cpp",
-            compiler=str(tc_b.compiler),
-            constructor=str(tc_b.ninja),
-            libraries=[],
+            fields={
+                "compiler": str(tc_b.compiler),
+                "constructor": str(tc_b.ninja),
+                "generator": "",
+                "libraries": [],
+            },
         )
         write_cmake_user_presets(self.project, kit_b)
         write_cmake_user_presets(self.project, self.kit)
@@ -314,15 +327,15 @@ class PresetTests(unittest.TestCase):
             names,
             [
                 "user-preset",
-                "jcevns-kit-debug",
-                "jcevns-kit-release",
-                "jcevns-kit-b-debug",
-                "jcevns-kit-b-release",
+                "jcevns-cpp-kit-debug",
+                "jcevns-cpp-kit-release",
+                "jcevns-cpp-kit-b-debug",
+                "jcevns-cpp-kit-b-release",
             ],
         )
         build_names = [item["name"] for item in data["buildPresets"]]
-        self.assertIn("jcevns-kit-debug-build", build_names)
-        self.assertIn("jcevns-kit-b-debug-build", build_names)
+        self.assertIn("jcevns-cpp-kit-debug-build", build_names)
+        self.assertIn("jcevns-cpp-kit-b-debug-build", build_names)
 
     def test_existing_invalid_files(self) -> None:
         target = self.project / PRESETS_FILENAME
@@ -343,17 +356,23 @@ class PresetTests(unittest.TestCase):
             write_cmake_user_presets(self.project, self.kit)
 
     def test_empty_or_missing_fields(self) -> None:
-        empty = Kit(name="empty")
+        empty = Kit(name="empty", language="cpp")
         with self.assertRaisesRegex(JcevnsError, "已被清空"):
             write_cmake_user_presets(self.project, empty)
         no_constructor = Kit(
-            name="x", language="cpp", compiler=str(self.tc.compiler),
+            name="x",
+            language="cpp",
+            fields={"compiler": str(self.tc.compiler)},
         )
         with self.assertRaisesRegex(JcevnsError, "缺少构建器"):
             write_cmake_user_presets(self.project, no_constructor)
         unknown_language = Kit(
-            name="x", language="brainfuck",
-            compiler=str(self.tc.compiler), constructor=str(self.tc.ninja),
+            name="x",
+            language="brainfuck",
+            fields={
+                "compiler": str(self.tc.compiler),
+                "constructor": str(self.tc.ninja),
+            },
         )
         with self.assertRaisesRegex(JcevnsError, "无法识别的语言"):
             write_cmake_user_presets(self.project, unknown_language)

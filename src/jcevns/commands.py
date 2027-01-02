@@ -11,12 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .compilers import (
-    normalize_libraries,
-    resolve_compiler,
-    resolve_constructor,
-    validate_generator,
-)
+from .adapters import all_field_specs, require_adapter
 from .config import ConfigStore
 from .environment import (
     activation_overrides,
@@ -27,44 +22,85 @@ from .environment import (
 )
 from .errors import JcevnsError
 from .global_env import apply_global, clear_global
-from .languages import require_implemented_language
+from .languages import (
+    LANGUAGES,
+    Language,
+    require_implemented_language,
+)
 from .models import Kit
 from .paths import validate_kit_name
-from .presets import preset_names, write_cmake_user_presets
 from .shell_integration import (
     render_init_script,
     resolve_shell_command,
 )
 
 
-def _require_kit(kits: dict[str, Kit], name: str) -> Kit:
-    kit = kits.get(name)
+def _require_kit(
+    kits: dict[str, dict[str, Kit]],
+    language: Language,
+    name: str,
+) -> Kit:
+    kit = kits.get(language.code, {}).get(name)
     if kit is None:
-        raise JcevnsError(f"配置不存在：{name}")
+        raise JcevnsError(f"配置不存在：{name}（语言 {language.display_name}）")
     return kit
 
 
+def _provided_fields(args) -> set[str]:
+    return {
+        name
+        for name in all_field_specs()
+        if getattr(args, f"field_{name}", None) is not None
+    }
+
+
+def _check_supported_fields(adapter, provided: set[str]) -> None:
+    supported = {spec.name for spec in adapter.fields}
+    extra = provided - supported
+    if not extra:
+        return
+    specs = all_field_specs()
+    flags = "、".join(specs[name].flag for name in sorted(extra))
+    raise JcevnsError(f"{adapter.language.display_name} 语言不支持参数：{flags}")
+
+
+def _default_field_value(value):
+    return list(value) if isinstance(value, list) else value
+
+
 def cmd_add(args) -> int:
+    language = require_implemented_language(args.language)
+    adapter = require_adapter(language.code)
+    provided = _provided_fields(args)
+    _check_supported_fields(adapter, provided)
+
     name = validate_kit_name(args.kitname)
     store = ConfigStore()
     kits = store.load()
-    if name in kits:
+    if name in kits.get(language.code, {}):
         raise JcevnsError("该配置已存在")
 
-    language = require_implemented_language(args.language)
-    compiler = resolve_compiler(args.compiler)
-    constructor = resolve_constructor(args.constructor)
-    libraries = normalize_libraries(args.library or [])
-    generator = validate_generator(args.generator or "")
+    missing = [
+        spec.flag
+        for spec in adapter.fields
+        if spec.required and getattr(args, spec.dest) is None
+    ]
+    if missing:
+        raise JcevnsError("缺少必填参数：" + "、".join(missing))
 
-    kits[name] = Kit(
+    defaults = adapter.default_fields()
+    fields = {
+        key: _default_field_value(value) for key, value in defaults.items()
+    }
+    for spec in adapter.fields:
+        raw = getattr(args, spec.dest)
+        if raw is not None:
+            fields[spec.name] = adapter.normalize_field(spec.name, raw)
+
+    kits.setdefault(language.code, {})[name] = Kit(
         name=name,
         language=language.code,
-        # 配置里统一保存可执行文件路径；根目录 / bin 目录输入都会被规范化到这里。
-        compiler=str(compiler.executable),
-        constructor=str(constructor),
-        generator=generator,
-        libraries=libraries,
+        fields=fields,
     )
     store.save(kits)
     print(f"已添加配置：{name}")
@@ -72,55 +108,48 @@ def cmd_add(args) -> int:
 
 
 def cmd_set(args) -> int:
+    language = require_implemented_language(args.language)
+    adapter = require_adapter(language.code)
+    provided = _provided_fields(args)
+    _check_supported_fields(adapter, provided)
+
     store = ConfigStore()
     kits = store.load()
     target_name = args.kitname
-    kit = _require_kit(kits, target_name)
+    kit = _require_kit(kits, language, target_name)
     changed = False
 
-    # 改名要最先校验，避免改到一半才发现重名。
     new_name = target_name
     if args.new_name is not None:
         new_name = validate_kit_name(args.new_name)
-        if new_name in kits:
+        if new_name in kits.get(language.code, {}):
             raise JcevnsError("该配置已存在")
         changed = True
 
-    if args.language is not None:
-        kit.language = require_implemented_language(args.language).code
-        changed = True
-    if args.compiler is not None:
-        kit.compiler = str(resolve_compiler(args.compiler).executable)
-        changed = True
-    if args.constructor is not None:
-        kit.constructor = str(resolve_constructor(args.constructor))
-        changed = True
-    if args.generator is not None:
-        kit.generator = validate_generator(args.generator)
-        changed = True
-    if args.library is not None:
-        # 只要出现 --library 就是全量替换；不带值表示清空库列表。
-        kit.libraries = normalize_libraries(args.library)
+    for spec in adapter.fields:
+        raw = getattr(args, spec.dest)
+        if raw is None:
+            continue
+        kit.fields[spec.name] = adapter.normalize_field(spec.name, raw)
         changed = True
 
     if not changed:
+        flags = " / ".join(spec.flag for spec in adapter.fields)
         raise JcevnsError(
-            "没有指定要修改的内容（可用 --new-name / --language / --compiler / "
-            "--constructor / --library）"
+            f"没有指定要修改的内容（可用 --new-name / {flags}）"
         )
 
     kit.name = new_name
     if new_name == target_name:
-        kits[target_name] = kit
+        kits[language.code][target_name] = kit
     else:
-        # 保留其它 kit 的原有顺序，只替换这一个键。
         renamed: dict[str, Kit] = {}
-        for key, value in kits.items():
+        for key, value in kits[language.code].items():
             if key == target_name:
                 renamed[new_name] = kit
             else:
                 renamed[key] = value
-        kits = renamed
+        kits[language.code] = renamed
     store.save(kits)
 
     if new_name != target_name:
@@ -130,111 +159,132 @@ def cmd_set(args) -> int:
     return 0
 
 
-def _select_targets(args, kits: dict[str, Kit]) -> tuple[bool, list[str]]:
-    """解析 del / clear 的目标；返回 (是否 --all, kit 名称列表)。"""
+def _select_targets(
+    args,
+    kits: dict[str, dict[str, Kit]],
+    *,
+    action: str,
+) -> list[tuple[Language, str]]:
+    """解析 del / clear 的目标；返回 [(语言, kit 名称), ...]。
+
+    --language 省略时在所有已支持语言中查找；--all 时列出范围内全部 kit。
+    指定了名字但任何范围内都找不到时，直接报“配置不存在”，不进入确认。
+    """
+    language = (
+        require_implemented_language(args.language)
+        if args.language is not None
+        else None
+    )
+    scopes = [language] if language is not None else list(LANGUAGES)
+
     if args.all:
-        return True, list(kits.keys())
+        targets: list[tuple[Language, str]] = []
+        for scope in scopes:
+            for name in kits.get(scope.code, {}):
+                targets.append((scope, name))
+        return targets
+
     names = list(args.kits)
     if not names:
         raise JcevnsError("请指定 kit 名称，或使用 --all")
-    missing = [name for name in names if name not in kits]
+
+    targets = []
+    missing: list[str] = []
+    for name in names:
+        found = False
+        for scope in scopes:
+            if name in kits.get(scope.code, {}):
+                targets.append((scope, name))
+                found = True
+        if not found and name not in missing:
+            missing.append(name)
     if missing:
         raise JcevnsError("配置不存在：" + "、".join(missing))
-    # 去重但保留顺序，避免同一个名字删/清两次。
-    unique: list[str] = []
-    for name in names:
-        if name not in unique:
-            unique.append(name)
-    return False, unique
+    return targets
+
+
+def _confirm_targets(verb: str, targets: list[tuple[Language, str]]) -> bool:
+    """列出将操作的 kit 并询问 y/n；y/Y/回车同意，其它输入取消。"""
+    print(f"将{verb}以下 kit：")
+    for language, name in targets:
+        print(f"  {language.display_name}: {name}")
+    try:
+        answer = input(f"确认{verb}？(y/n) ")
+    except EOFError:
+        print()
+        return False
+    answer = answer.strip()
+    return answer == "" or answer.casefold() == "y"
 
 
 def cmd_del(args) -> int:
     store = ConfigStore()
     kits = store.load()
-    is_all, names = _select_targets(args, kits)
-
-    if is_all:
-        if not kits:
-            print("没有可删除的配置")
-            return 0
-        count = len(kits)
-        store.save({})
-        print(f"已删除全部配置（{count} 个）")
+    targets = _select_targets(args, kits, action="删除")
+    if not targets:
+        print("没有可删除的配置")
+        return 0
+    if not _confirm_targets("删除", targets):
+        print("已取消")
         return 0
 
-    for name in names:
-        kits.pop(name, None)
+    for language, name in targets:
+        kits.get(language.code, {}).pop(name, None)
+        if not kits.get(language.code):
+            kits.pop(language.code, None)
     store.save(kits)
-    for name in names:
-        print(f"已删除配置：{name}")
+    print(f"已删除 {len(targets)} 个 kit。")
     return 0
 
 
 def cmd_clear(args) -> int:
     store = ConfigStore()
     kits = store.load()
-    is_all, names = _select_targets(args, kits)
-
-    if is_all:
-        if not kits:
-            print("没有配置可清空")
-            return 0
-        for kit in kits.values():
-            # 全清空：语言、编译器、构造器、库全部清除，但名字保留。
-            kit.language = ""
-            kit.compiler = ""
-            kit.constructor = ""
-            kit.generator = ""
-            kit.libraries = []
-        store.save(kits)
-        print(f"已清空全部配置的字段（保留 {len(kits)} 个 kit 名称）")
+    targets = _select_targets(args, kits, action="清空")
+    if not targets:
+        print("没有可清空的配置")
+        return 0
+    if not _confirm_targets("清空", targets):
+        print("已取消")
         return 0
 
-    for name in names:
-        kit = kits[name]
-        kit.language = ""
-        kit.compiler = ""
-        kit.constructor = ""
-        kit.generator = ""
-        kit.libraries = []
+    for language, name in targets:
+        kit = kits[language.code][name]
+        adapter = require_adapter(language.code)
+        kit.fields = adapter.default_fields()
     store.save(kits)
-    for name in names:
-        print(f"已清空配置：{name}")
+    print(f"已清空 {len(targets)} 个 kit 的配置。")
     return 0
 
 
 def _eval_mode() -> str | None:
-    mode = os.environ.get("JCEVNS_SHELL_EVAL")
-    return mode if mode in ("powershell", "posix") else None
+    """当前是否由 shell 函数调用：返回 powershell / posix / None。"""
+    value = os.environ.get("JCEVNS_SHELL_EVAL", "")
+    if value in ("powershell", "posix"):
+        return value
+    return None
 
 
 def cmd_use(args) -> int:
+    language = require_implemented_language(args.language)
+    adapter = require_adapter(language.code)
     store = ConfigStore()
-    kit = _require_kit(store.load(), args.kit)
+    kit = _require_kit(store.load(), language, args.kit)
     kit_env = build_kit_environment(kit)
     eval_mode = _eval_mode()
 
-    # --ide 直接写当前工作目录的 CMakeUserPresets.json。
+    ide_message: str | None = None
     if args.ide:
-        target = write_cmake_user_presets(Path.cwd(), kit)
-        names = preset_names(kit.name)
-        message = (
-            f"已写入 CMake 预设：{target}"
-            f"（{names['debug']}、{names['release']}）"
-        )
+        ide_message = adapter.apply_ide(kit, Path.cwd())
         if not eval_mode:
             # 在 shell 集成里，这句提示稍后会作为脚本里的输出语句生成。
-            print(message)
+            print(ide_message)
 
     if eval_mode:
         overrides = activation_overrides(kit_env, os.environ)
         messages = []
-        if args.ide:
-            names = preset_names(kit.name)
-            messages.append(
-                f"已写入 CMake 预设：{Path.cwd() / 'CMakeUserPresets.json'}"
-                f"（{names['debug']}、{names['release']}）"
-            )
+        if ide_message:
+            messages.append(ide_message)
         messages.append(f"已切换环境：{kit.name}")
         if eval_mode == "powershell":
             sys.stdout.write(render_powershell_activation(overrides, messages))
@@ -245,24 +295,34 @@ def cmd_use(args) -> int:
 
     if args.ide:
         # 没有 shell 集成时只能生成预设，不能直接改当前终端。
-        print("提示：当前终端没有加载 JCEvns shell 函数，环境变量不会在这里切换。")
-        print("     需要立即切换请使用 jcevns shell <kit>，或先加载 shell 集成。")
+        print("提示：当前终端没有加载 Jcevns shell 函数，环境变量不会在这里切换。")
+        print(
+            "     需要立即切换请使用 jcevns shell <语言> <kit>，"
+            "或先加载 shell 集成。"
+        )
         return 0
 
     raise JcevnsError(
         "当前终端没有加载 Jcevns shell 集成，无法修改它的环境变量。\n"
         "  PowerShell：在 $PROFILE 加入  Invoke-Expression (& jcevns init powershell | Out-String)\n"
         "  bash/zsh  ：在启动文件加入  eval \"$(jcevns init bash)\"（zsh 换成 init zsh）\n"
-        "  或者使用  jcevns shell <kit> 开新终端、jcevns run <kit> -- <命令> 临时运行，\n"
-        "  或在当前目录生成 CMake 预设：jcevns use <kit> --ide"
+        "  或者使用  jcevns shell <语言> <kit> 开新终端、jcevns run <语言> <kit> -- <命令> 临时运行，\n"
+        "  或在当前目录生成 CMake 预设：jcevns use <语言> <kit> --ide"
     )
 
 
 def cmd_global(args) -> int:
     if args.clear:
-        if args.kit:
-            raise JcevnsError("使用 --clear 时不要再指定 kit 名称")
-        result = clear_global()
+        if args.language is not None or args.kit is not None:
+            raise JcevnsError(
+                "使用 --clear 时不要再指定语言位置参数或 kit；"
+                "要限定语言请用 --language <语言>"
+            )
+        language_codes: tuple[str, ...] | None = None
+        if args.language_option is not None:
+            language = require_implemented_language(args.language_option)
+            language_codes = (language.code,)
+        result = clear_global(language_codes)
         if not result.changed:
             print("没有发现 Jcevns 写入的持久环境，无需清理。")
             return 0
@@ -271,14 +331,17 @@ def cmd_global(args) -> int:
             if result.removed_variables:
                 print("已删除：" + "、".join(result.removed_variables))
             if result.path_cleaned:
-                print("已从用户 PATH 移除 %JCEVNS_PATH%。")
-            if result.cmake_prefix_cleaned:
-                print("已清理 CMAKE_PREFIX_PATH 中由 Jcevns 注入的目录。")
+                print("已从用户 PATH 移除 Jcevns 的语言占位符。")
+            if result.tracked_env_cleaned:
+                print(
+                    "已清理以下变量中由 Jcevns 注入的目录："
+                    + "、".join(result.tracked_env_cleaned)
+                )
             print("新开的终端和 IDE 才会生效；已经打开的终端需要重新打开。")
         else:
             print("已清理 Jcevns 写入的全局环境。")
-            if result.script_removed:
-                print(f"已删除全局环境文件：{result.script_path}")
+            for script in result.scripts_removed:
+                print(f"已删除全局环境文件：{script}")
             if result.startup_files:
                 print("已从 shell 启动文件移除受管区块：")
                 for startup_file in result.startup_files:
@@ -286,19 +349,27 @@ def cmd_global(args) -> int:
             print("新开终端后生效；当前终端需要重新打开。")
         print("配置里的 kit 未改动。")
         return 0
-    if not args.kit:
+
+    if args.language_option is not None:
+        raise JcevnsError("--language 只能和 global --clear 一起使用")
+    if args.language is None or args.kit is None:
         raise JcevnsError(
-            "缺少 kit 名称：jcevns global <kit>；或使用 jcevns global --clear 清理"
+            "缺少参数：jcevns global <语言> <kit>；"
+            "或使用 jcevns global --clear [--language <语言>] 清理"
         )
+    language = require_implemented_language(args.language)
     store = ConfigStore()
-    kit = _require_kit(store.load(), args.kit)
+    kit = _require_kit(store.load(), language, args.kit)
     kit_env = build_kit_environment(kit)
     result = apply_global(kit_env)
 
     if result.platform == "windows":
-        print(f"已写入用户环境变量：{kit.name}")
+        print(f"已写入用户环境变量：{kit.name}（{language.display_name}）")
         print("新开的终端和 IDE 才会生效；当前终端可运行 jcevns use 立即切换。")
-        print("（已确保用户 PATH 中含 %JCEVNS_PATH%；以后切换只改 JCEVNS_* 的值。）")
+        print(
+            f"（已确保用户 PATH 中含 %{kit_env.path_variable}%；"
+            f"以后切换只改 JCEVNS_{language.env_prefix}_* 的值。）"
+        )
     else:
         print(f"已写入全局环境文件：{result.script_path}")
         print(f"已更新 shell 启动文件：{result.startup_file}")
@@ -319,8 +390,9 @@ def cmd_init(args) -> int:
 
 
 def cmd_shell(args) -> int:
+    language = require_implemented_language(args.language)
     store = ConfigStore()
-    kit = _require_kit(store.load(), args.kit)
+    kit = _require_kit(store.load(), language, args.kit)
     kit_env = build_kit_environment(kit)
     env = build_child_environment(kit_env, os.environ)
     try:
@@ -336,8 +408,9 @@ def cmd_shell(args) -> int:
 
 
 def cmd_run(args) -> int:
+    language = require_implemented_language(args.language)
     store = ConfigStore()
-    kit = _require_kit(store.load(), args.kit)
+    kit = _require_kit(store.load(), language, args.kit)
     kit_env = build_kit_environment(kit)
     env = build_child_environment(kit_env, os.environ)
 
@@ -345,7 +418,9 @@ def cmd_run(args) -> int:
     if command and command[0] == "--":
         command = command[1:]
     if not command:
-        raise JcevnsError("缺少要运行的命令：jcevns run <kit> -- <命令 ...>")
+        raise JcevnsError(
+            "缺少要运行的命令：jcevns run <语言> <kit> -- <命令 ...>"
+        )
 
     # Windows 的 CreateProcess 会用父进程的 PATH 去找可执行文件，而不是
     # env 参数里的 PATH；因此这里先用 kit 的 PATH 解析命令名。
